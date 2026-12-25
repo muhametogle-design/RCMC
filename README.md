@@ -16,7 +16,7 @@ Requirements: Node.js 22+, npm. (No system PostgreSQL needed — an embedded Pos
 npm install
 npm run build     # shared → client → server
 npm start         # unified production server on http://0.0.0.0:3000
-npm test          # automated RBAC/security/workflow/audit integration suite (143 checks)
+npm test          # automated RBAC/security/workflow/audit integration suite (154 checks)
 ```
 
 Open the printed URL, sign in with a DEMO account (below). First boot creates the UTF-8 PostgreSQL cluster in `data/pgdata`, applies migrations, and seeds Sool Region DEMO DATA.
@@ -106,14 +106,16 @@ scanning. Evidence and exact scope: [`docs/security-audit.md`](docs/security-aud
 
 Remaining limitations:
 
-- **Browser E2E is authored but unexecuted here.** Playwright covers all four court levels
-  (`e2e/court-levels.spec.ts`); the sandbox cannot download Chromium. Run `npm run test:e2e` on a
-  runner with browsers installed.
-- **Rate limiting is per process.** Multi-instance deployments need a shared limiter store.
-- **Audit WORM export is not implemented.** Runtime privileges block tampering, but durable
-  tamper-evidence still needs external/object-lock export of the hash chain.
-- **Backup scheduling/off-host copies are operational.** Encryption, retention and restore are
-  tested; cron and off-host replication live in `docs/disaster-recovery.md`.
+- **Browser E2E executed with Chromium 138 (8/8)** against a dedicated release server
+  (`docs/evidence/browser-e2e.txt`). It has **not** run on GitHub-hosted CI: workflow is provided
+  at `docs/ci/browser-e2e.yml`, but this session's GitHub App token cannot push workflow files.
+- **Rate limiting is per process.** Multi-instance deployments need a shared limiter store
+  (sessions, audit and data sharing are validated across two instances).
+- **Backup scheduling and true off-site replication are operational.** Encryption, retention,
+  copy to a separate off-host directory, full restore and **document bytes** are tested; cron and
+  geographic replication live in `docs/disaster-recovery.md`.
+- **Audit export is signed and verifiable, but not pushed to WORM/SIEM.** See
+  `docs/audit-export.md`.
 - **MFA is readiness, not a full programme.** TOTP enroll/activate/enforcement exist; recovery
   codes, role-based enforcement and SSO/OIDC do not.
 - **No password reset or breach-list check.** Password policy is 12+ chars with upper/lower/digit/
@@ -130,7 +132,7 @@ Remaining limitations:
 ```bash
 npm test
 ```
-Boots real PostgreSQL + API and runs 143 checks: health, login/lockout, session revocation, clerk denied sealed case (403 + list exclusion) vs judge access, admin/clerk judgment denial, judge record→revise→approve, courtroom/judge conflict (409) + conflict lookup, appeal hierarchy (400), Supreme Court creation denial (403), chief-only referrals, document upload/SHA-256/download + confidential-download denial, registrar review accept/return (+ mandatory reason, duplicate-accept 409, review history), judicial assignment (court-scope 400, duplicate 409, history), case closure (judicial-only 403, bilingual reason 400, duplicate 409, closed-case immutability 409), case workspace timeline aggregation, hearing attendance/adjournment rules + authorized next hearing, judgment revision history + approval scoping, appeal transfer hierarchy + history, archive search filters + confidential filtering, dashboard task queues, reports, settings/backup authorization, audit-chain verification, logout revocation.
+Boots real PostgreSQL + API and runs 154 checks: health, login/lockout, session revocation, clerk denied sealed case (403 + list exclusion) vs judge access, admin/clerk judgment denial, judge record→revise→approve, courtroom/judge conflict (409) + conflict lookup, appeal hierarchy (400), Supreme Court creation denial (403), chief-only referrals, document upload/SHA-256/download + confidential-download denial, registrar review accept/return (+ mandatory reason, duplicate-accept 409, review history), judicial assignment (court-scope 400, duplicate 409, history), case closure (judicial-only 403, bilingual reason 400, duplicate 409, closed-case immutability 409), case workspace timeline aggregation, hearing attendance/adjournment rules + authorized next hearing, judgment revision history + approval scoping, appeal transfer hierarchy + history, archive search filters + confidential filtering, dashboard task queues, reports, settings/backup authorization, audit-chain verification, logout revocation.
 
 Security-audit regressions (section 18): cross-court mutation **and read** isolation, user-administration
 privilege escalation, database-level audit immutability, least-privilege runtime role, concurrent case
@@ -139,20 +141,33 @@ reflection, malformed-JSON handling, upload content spoofing, executable rejecti
 backstop, archive court/confidential scope and migration idempotency.
 
 Production-hardening regressions (section 19): encrypted backup + tamper detection + **real restore drill
-into a throwaway database**, retention, production env gate, password policy, global rate limiting,
-idle-session expiry, MFA enrollment/enforcement and antivirus fail-closed scanning.
+into a throwaway database**, **off-host copy restored after deleting the local artefact**, document bytes
+restored and hash-verified, retention, production env gate, password policy, global rate limiting,
+idle-session expiry, MFA enrollment/enforcement, antivirus fail-closed scanning, signed audit export
+(tamper detection) and regional-oversight read policy for System Administrator/Records Officer.
 
 Disaster recovery: [`docs/disaster-recovery.md`](docs/disaster-recovery.md). Migration recovery:
-[`docs/migration-recovery.md`](docs/migration-recovery.md). Full findings and remaining production
-limitations: [`docs/security-audit.md`](docs/security-audit.md).
+[`docs/migration-recovery.md`](docs/migration-recovery.md). Audit export:
+[`docs/audit-export.md`](docs/audit-export.md). Final release validation with executed evidence:
+[`docs/final-release-validation.md`](docs/final-release-validation.md). Full findings and remaining
+production limitations: [`docs/security-audit.md`](docs/security-audit.md).
+
+Additional validation scripts:
+
+```bash
+npm run validate:multi       # two instances, concurrent sessions, runtime-role restart recovery
+npm run validate:migration   # restore prod-like copy, failed migration rollback, recovery
+npm run verify:audit-export -- export.json
+```
 
 Frontend checks: `npx tsc -p client/tsconfig.json --noEmit` and `npm run build -w client` are clean; every button/form on the new pages calls an endpoint exercised by the suite above (no client-side-only actions).
 
-Browser E2E: `npx playwright install chromium && npm run test:e2e` against a running server
-(`npm start`, or set `E2E_BASE_URL`). The specs cover District, Regional, Court of Appeal and
-Supreme Court levels plus Chief Justice oversight. They are type-checked (`npx tsc -p
-e2e/tsconfig.json --noEmit`) but **could not run in this sandbox** because browser binaries cannot
-be downloaded — that limitation is stated in the audit document rather than hidden.
+Browser E2E: `npm run test:e2e` against a running server (`npm start`, or set `E2E_BASE_URL`);
+install Playwright's Chromium or point `E2E_CHROMIUM_PATH` at a Chromium binary. The suite covers
+District, Regional, Court of Appeal and Supreme Court levels plus Chief Justice oversight and the
+System Administrator/Records Officer read policy. It executed **8/8** with Chromium 138 during final
+validation (`docs/evidence/browser-e2e.txt`). GitHub-hosted CI is not enabled because the session's
+GitHub App token cannot push workflow files (`docs/ci/browser-e2e.yml` is ready to install).
 
 **Manual smoke script:**
 1. Sign in as `clerk.demo` → Cases: sealed case `RCMS/RC/2026/0202` is absent; Dashboard shows hidden-count notice.

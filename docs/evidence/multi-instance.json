@@ -1,0 +1,90 @@
+{
+  "executed_at": "2026-12-25T15:55:03.174Z",
+  "host": "e2b.local",
+  "node": "v22.22.3",
+  "pg_port": 55510,
+  "results": [
+    {
+      "name": "Instance A starts with the restricted runtime role",
+      "pass": true,
+      "detail": "{\"role\":\"rcms_app_runtime\",\"least_privilege\":true,\"superuser\":false,\"owns_tables\":false}"
+    },
+    {
+      "name": "Instance B joins the same cluster with the same least-privilege role",
+      "pass": true,
+      "detail": "{\"role\":\"rcms_app_runtime\",\"least_privilege\":true,\"superuser\":false,\"owns_tables\":false}"
+    },
+    {
+      "name": "Chief Justice signs in on instance A",
+      "pass": true,
+      "detail": "status=200"
+    },
+    {
+      "name": "Session created on A authenticates on B (shared session store)",
+      "pass": true,
+      "detail": "status=200"
+    },
+    {
+      "name": "Concurrent case registrations from two instances both succeed",
+      "pass": true,
+      "detail": "statuses=201,201 numbers=RCMS/CA-SOOL/2026/0303,RCMS/CA-SOOL/2026/0304"
+    },
+    {
+      "name": "Audit hash chain stays valid across concurrent instances",
+      "pass": true,
+      "detail": "verified=8/8"
+    },
+    {
+      "name": "Signed audit export from instance B verifies",
+      "pass": true,
+      "detail": "entries=9"
+    },
+    {
+      "name": "Case created on A is readable on B",
+      "pass": true,
+      "detail": "status=200"
+    },
+    {
+      "name": "Instance B shuts down gracefully (SIGTERM)",
+      "pass": true,
+      "detail": "{\"code\":0,\"signal\":null}"
+    },
+    {
+      "name": "Instance A remains healthy after B shuts down",
+      "pass": true,
+      "detail": "status=200"
+    },
+    {
+      "name": "Instance B restarts with the runtime role, the session survives and data is intact",
+      "pass": true,
+      "detail": "role=rcms_app_runtime session=200 case=200"
+    },
+    {
+      "name": "Restarted instance B shuts down gracefully (SIGTERM)",
+      "pass": true,
+      "detail": "{\"code\":0,\"signal\":null}"
+    },
+    {
+      "name": "Instance A shuts down gracefully (SIGTERM)",
+      "pass": true,
+      "detail": "{\"code\":0,\"signal\":null}"
+    },
+    {
+      "name": "Shutdown closes both database pools without leaking processes",
+      "pass": true,
+      "detail": "both exited with code 0"
+    },
+    {
+      "name": "Instance A recovers after a full stop (cluster restart, same data and runtime role)",
+      "pass": true,
+      "detail": "role=rcms_app_runtime login=200 case=200"
+    },
+    {
+      "name": "Recovered instance A shuts down gracefully (SIGTERM)",
+      "pass": true,
+      "detail": "{\"code\":0,\"signal\":null}"
+    }
+  ],
+  "passed": 16,
+  "total": 16
+}

@@ -1,0 +1,21 @@
+RCMS browser E2E — final release validation
+date_utc: 2026-12-25T15:55:40Z
+chromium: Chromium 138.0.7204.0
+playwright: Version 1.66.1
+node: v22.22.3
+server: http://127.0.0.1:3010 (embedded PostgreSQL 16.16, DEMO seed, runtime role rcms_app_runtime)
+command: E2E_BASE_URL=http://127.0.0.1:3010 E2E_CHROMIUM_PATH=/tmp/chromium npx playwright test --config e2e/playwright.config.ts
+
+
+Running 8 tests using 1 worker
+
+  ✓  1 e2e/court-levels.spec.ts:13:3 › court levels › district court clerk is scoped to the district court (917ms)
+  ✓  2 e2e/court-levels.spec.ts:25:3 › court levels › regional court administrator cannot read or review a district case (1.4s)
+  ✓  3 e2e/court-levels.spec.ts:43:3 › court levels › court of appeal judge sees appellate work and cannot close a district case (714ms)
+  ✓  4 e2e/court-levels.spec.ts:62:3 › court levels › supreme court is external tracking only (cannot create supreme cases) (673ms)
+  ✓  5 e2e/court-levels.spec.ts:84:3 › court levels › chief justice has explicit regional read oversight across courts (665ms)
+  ✓  6 e2e/court-levels.spec.ts:97:3 › regional oversight policy › Chief Justice reads sealed cases and verifies the audit chain (700ms)
+  ✓  7 e2e/court-levels.spec.ts:116:3 › regional oversight policy › System Administrator has regional read but no access to sealed cases (1.3s)
+  ✓  8 e2e/court-levels.spec.ts:139:3 › regional oversight policy › Records Officer has regional read and archive access but no judicial powers (595ms)
+
+  8 passed (7.7s)

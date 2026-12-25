@@ -8,7 +8,7 @@ import multer from 'multer';
 import { config } from './config.js';
 import { csrfGuard } from './middleware/auth.js';
 import { globalRateLimiter } from './middleware/rateLimit.js';
-import { getPool } from './db/postgres.js';
+import { getPool, getRuntimeProfile } from './db/postgres.js';
 import { authRouter } from './routes/auth.js';
 import { courtsRouter } from './routes/courts.js';
 import { usersRouter } from './routes/users.js';
@@ -78,11 +78,21 @@ export function createApp(): express.Express {
     try {
       const pool = getPool();
       const ver = await pool.query('SELECT version() AS version');
+      const runtime = getRuntimeProfile();
       res.json({
         status: 'ok',
         service: 'RCMS Sool Region — API',
         database: 'postgresql',
         database_version: String(ver.rows[0].version),
+        runtime_role: runtime
+          ? {
+              role: runtime.role,
+              least_privilege:
+                !runtime.superuser && !runtime.tableOwner && !runtime.canUpdateAudit && !runtime.canDeleteAudit && !runtime.canTruncateAudit && !runtime.canAlterAudit,
+              superuser: runtime.superuser,
+              owns_tables: runtime.tableOwner,
+            }
+          : { role: 'initializing', least_privilege: false },
         demo_data: true,
         timestamp: new Date().toISOString(),
       });

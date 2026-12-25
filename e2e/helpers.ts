@@ -4,6 +4,7 @@ export const DEMO_PASSWORD = process.env.E2E_DEMO_PASSWORD || 'Demo@RCMS2026!';
 
 export interface Session {
   page: Page;
+  me: { id: string; username: string; role: string; court_id: string | null };
   courts: Array<{ id: string; code: string; court_level: string }>;
   cases: Array<{ id: string; case_number: string; court_id: string; assigned_judge_id?: string | null; confidentiality_level: string; status: string }>;
 }
@@ -16,15 +17,16 @@ export async function login(page: Page, username: string, password = DEMO_PASSWO
   await page.locator('form button[type="submit"]').click();
   await expect(page).not.toHaveURL(/\/login/, { timeout: 15_000 });
 
-  const me = await page.request.get('/api/v1/auth/me');
-  expect(me.ok(), `auth/me for ${username}`).toBeTruthy();
+  const meRes = await page.request.get('/api/v1/auth/me');
+  expect(meRes.ok(), `auth/me for ${username}`).toBeTruthy();
+  const me = (await meRes.json()).user as Session['me'];
   const courtsRes = await page.request.get('/api/v1/courts');
   expect(courtsRes.ok()).toBeTruthy();
   const courts = (await courtsRes.json()).courts ?? [];
   const casesRes = await page.request.get('/api/v1/cases?limit=200');
   expect(casesRes.ok()).toBeTruthy();
   const cases = (await casesRes.json()).cases ?? [];
-  return { page, courts, cases };
+  return { page, me, courts, cases };
 }
 
 export async function api<T = any>(page: Page, path: string, init?: { method?: string; data?: unknown }): Promise<{ status: number; body: T }> {

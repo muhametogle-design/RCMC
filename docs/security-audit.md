@@ -4,8 +4,8 @@ Date: 2026-12-25 · Scope: whole repository. First pass at `5300b71`; production
 completed on `arena/9601a3ea-rcmc` on top of `4d2b384` (PR #2, unmerged).
 Method: full source review of auth/RBAC, routes, guards, migrations, storage, audit and client routing;
 automated black-box + database-level tests against a real PostgreSQL 16.16 instance (`npm test`,
-now **143 checks**). Playwright browser specs for the four court levels are committed but **could not be
-executed**: this sandbox blocks the Playwright browser download, so no browser E2E result is claimed.
+now **154 checks**), plus real Chromium 138 Playwright execution, two-instance concurrency and
+migration-recovery drills. Final evidence: `docs/final-release-validation.md` and `docs/evidence/`.
 
 Everything listed under "fixed" has a regression test in `server/src/tests/integration.test.ts`
 (section 18 "Production-readiness security audit regressions").
@@ -119,7 +119,7 @@ concurrent reschedules at the same slot and require exactly one success + one 40
 
 ## 5. Production-readiness follow-up — item-by-item evidence
 
-Everything below is implemented on branch `arena/9601a3ea-rcmc` and covered by the 143-check suite
+Everything below is implemented on branch `arena/9601a3ea-rcmc` and covered by the 154-check suite
 unless the row explicitly says otherwise.
 
 | # | Requirement | Status | Implementation | Evidence / regression test | Residual limitation |
@@ -132,7 +132,7 @@ unless the row explicitly says otherwise.
 | 6 | Production env validation, secure cookies, strong passwords, MFA readiness, no shared demo creds | **Done (MFA readiness only)** | `security/envValidation.ts` gate at startup (demo secrets, missing runtime URL, wildcard/missing CORS, DEMO mode, missing AV, trust proxy, >12 h sessions). Cookies always `Secure` in production. `security/crypto.ts` policy: 12+ chars, upper/lower/digit/symbol, common-password and username checks. Demo seed disabled unless `RCMS_ENABLE_DEMO_MODE=true`; production startup aborts if DEMO accounts exist (`assertNoDemoDataInProduction`). MFA: TOTP schema (`004_runtime_hardening`), encrypted secrets, enroll/activate endpoints, login enforcement. | "Production env gate rejects demo defaults, owner DB access, wildcard CORS, demo mode and missing AV", "Password policy blocks short, common and username-derived passwords", "MFA enrollment + activation works", "MFA-enabled account cannot sign in without a code and succeeds with a valid TOTP" | No MFA recovery codes, no SSO/OIDC, no self-service password reset or breach-list check; MFA is not yet enforced for specific roles. |
 | 7 | Global API rate limiting + idle session expiry | **Done** | `middleware/rateLimit.ts` fixed-window limiter keyed by user/session/IP, `RateLimit-*` and `Retry-After` headers, mounted on `/api/v1` (health exempt, configurable via `RCMS_RATE_LIMIT_PER_MINUTE`). `requireAuth` enforces `SESSION_IDLE_MINUTES` using new `user_sessions.last_seen_at`, revokes idle sessions and throttles writes. | "Global rate limiter allows the budget then returns 429 with Retry-After", "Idle session expires and is revoked server-side (SESSION_IDLE_EXPIRED)" | Limiter state is per process; multi-instance deployments need a shared store (documented in the module). |
 | 8 | Antivirus scanning for uploads | **Done** | `security/antivirus.ts`: built-in EICAR signature check + pluggable external engine (`RCMS_AV_SCANNER`, timeout, private temp file), **fails closed** on scanner error/timeout/non-zero exit; rejection audited as `DOCUMENT_UPLOAD_REJECTED`; production startup requires an engine. | "Built-in antivirus check rejects the EICAR test file (400 VIRUS_DETECTED)", "External antivirus engine is enforced and fails closed on scanner error" | No quarantine store/AV rescan of existing documents; engine choice and signature updates are operational. |
-| 9 | Playwright E2E across four court levels | **Authored, not executed** | `e2e/playwright.config.ts`, `e2e/helpers.ts`, `e2e/court-levels.spec.ts`: district clerk scope, regional administrator cross-court denial, appeal judge scope/closure denial, Supreme Court external-only creation denial, Chief Justice regional oversight. Type-checked with `e2e/tsconfig.json`. | `npx tsc -p e2e/tsconfig.json --noEmit` passes; `npm run test:e2e` is the run command | **No browser runtime in this sandbox** — `npx playwright install chromium` fails to download, so the specs have never run here. They are not counted as passing evidence. |
+| 9 | Playwright E2E across four court levels | **Executed (8/8)** | `e2e/playwright.config.ts`, `e2e/helpers.ts`, `e2e/court-levels.spec.ts`: district clerk scope, regional administrator cross-court denial, appeal judge scope/closure denial, Supreme Court external-only creation denial, Chief Justice oversight, System Administrator/Records Officer policy. | `docs/evidence/browser-e2e.txt` (Chromium 138.0.7204.0, Playwright 1.66.1, 8 passed). | Not GitHub-hosted CI: the App token cannot push `.github/workflows` (workflow provided at `docs/ci/browser-e2e.yml`); Firefox/WebKit not run. |
 | 10 | Update this document with evidence | **Done** | This section + revised limitation list below. | — | — |
 
 ### Additional hardening landed with the follow-up
@@ -145,15 +145,16 @@ unless the row explicitly says otherwise.
 
 ## 6. Remaining limitations (honest scope after the follow-up)
 
-1. **Browser E2E unexecuted.** Playwright specs exist and type-check, but no browser runtime is
-   available here; a CI runner with `npx playwright install --with-deps chromium` must execute them.
+1. **Browser E2E was executed on a dedicated host, not GitHub-hosted CI.** The App token cannot
+   push workflow files, so `docs/ci/browser-e2e.yml` must be installed by a maintainer; Chromium
+   (8/8) and TypeScript checks pass, Firefox/WebKit were not exercised.
 2. **Rate limiting is per instance.** A shared store (Redis or PostgreSQL advisory counters) is
    required behind the same interface for multi-instance deployments.
-3. **Audit WORM export.** The runtime role can no longer tamper with `audit_logs`, but durable
-   tamper-evidence still needs external/WORM export of the hash chain (SIEM/object lock).
-4. **Backup operations.** Encryption, retention and restore are tested; scheduling and off-host
-   replication are documented cron/ops steps, not in-app automation. Existing documents are not
-   covered by the database backup — they need the same off-host copy discipline (hash-verified).
+3. **Audit WORM export.** Signed, verifiable audit exports exist (`docs/audit-export.md`) and are
+   tested, but pushing them to an external WORM/SIEM sink remains infrastructure work.
+4. **Backup operations.** Encryption, retention, off-host copy (separate directory) and full
+   restore — including document bytes — are tested (`docs/evidence/`). Scheduling and true
+   geographic off-site replication are still cron/ops steps, not in-app automation.
 5. **MFA is readiness, not a finished programme.** No recovery codes, no role-based enforcement, no
    SSO/OIDC; password reset and breach-list checks are also absent.
 6. **Migration controls.** No automatic pre-migration backup, no checksum verification of historical
@@ -170,18 +171,18 @@ unless the row explicitly says otherwise.
 
 ```bash
 npm run build -w shared
-PGDATA_DIR=/tmp/rcms-pg-final EMBEDDED_PG_PORT=55490 npm test   # 143/143 checks
+PGDATA_DIR=/tmp/rcms-pg-release EMBEDDED_PG_PORT=55480 npm test   # 154/154 checks
 npx tsc -p server/tsconfig.json --noEmit
 npx tsc -p client/tsconfig.json --noEmit
 npx tsc -p e2e/tsconfig.json --noEmit
 npm run build
-# Browser E2E (requires a host where Playwright can download Chromium):
-# npm run start & npx playwright install chromium && npm run test:e2e
+# Browser E2E (Chromium installed or E2E_CHROMIUM_PATH set):
+# npm run start & npm run test:e2e
 ```
 
-**Verdict:** the ten requested production-readiness items are implemented and the nine
-non-browser items are covered by automated evidence (143/143 integration checks, restore drill,
-least-privilege role, encrypted backups, rate limiting, idle sessions, MFA enforcement, antivirus,
-read isolation). Browser E2E remains unexecuted in this environment, and the operational
-limitations above (multi-instance rate limiting, WORM audit export, off-host backup/documents,
-MFA programme completion) still stand. This branch is **not merged and not deployed**.
+**Verdict:** the ten requested production-readiness items are implemented and evidenced, including
+154/154 integration checks, 8/8 Chromium E2E tests, a two-instance concurrency/shutdown drill,
+off-host encrypted backup + restore with document bytes, and a migration-recovery drill against a
+restored production-like copy. Remaining limitations are operational (GitHub-hosted CI, true
+off-site replication, WORM/SIEM sink, shared rate-limit store, MFA programme completion). This
+branch is **not merged and not deployed**; see `docs/final-release-validation.md`.

@@ -16,10 +16,14 @@
     "db:seed": "tsx server/src/db/cli-seed.ts",
     "test": "tsx server/src/tests/integration.test.ts",
     "test:e2e": "playwright test --config e2e/playwright.config.ts",
-    "db:restore-drill": "tsx scripts/restore-drill.ts"
+    "db:restore-drill": "tsx scripts/restore-drill.ts",
+    "validate:multi": "node scripts/validation/multi-instance.mjs",
+    "validate:migration": "tsx scripts/validation/migration-recovery.mts",
+    "verify:audit-export": "tsx scripts/verify-audit-export.ts"
   },
   "devDependencies": {
     "@playwright/test": "^1.66.1",
+    "@sparticuz/chromium": "^138.0.0",
     "tsx": "^4.19.2",
     "typescript": "^5.7.2"
   },

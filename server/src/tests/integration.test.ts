@@ -12,6 +12,8 @@ import { createApp } from '../app.js';
 import { getPool, getDatabaseName } from '../db/postgres.js';
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
+import crypto from 'node:crypto';
 import { config } from '../config.js';
 import { decryptBackup, isEncryptedBackup } from '../security/backupCrypto.js';
 import { runRestoreDrill, readEncryptedBackup } from '../services/backupService.js';
@@ -19,6 +21,7 @@ import { validateEnvironment } from '../security/envValidation.js';
 import { validatePasswordStrength } from '../security/crypto.js';
 import { createRateLimiter } from '../middleware/rateLimit.js';
 import { generateTotpSecret, totpCode } from '../security/mfa.js';
+import { verifyAuditExport, type AuditExportPackage } from '../security/auditExport.js';
 
 const results: Array<{ name: string; pass: boolean; detail?: string }> = [];
 function check(name: string, pass: boolean, detail?: string) {
@@ -30,7 +33,7 @@ interface Client {
   base: string;
   cookie: string;
   login: (username: string, password?: string, mfaCode?: string) => Promise<{ status: number; body: any }>;
-  req: (method: string, path: string, body?: unknown) => Promise<{ status: number; body: any; text: string }>;
+  req: (method: string, path: string, body?: unknown) => Promise<{ status: number; body: any; text: string; headers: Record<string, string> }>;
 }
 
 function makeClient(base: string): Client {
@@ -58,7 +61,7 @@ function makeClient(base: string): Client {
     } catch {
       parsed = null;
     }
-    return { status: res.status, body: parsed, text };
+    return { status: res.status, body: parsed, text, headers: Object.fromEntries(res.headers.entries()) };
   };
   return {
     base,
@@ -363,7 +366,7 @@ async function main() {
       const { envelope: decrypted } = readEncryptedBackup(backupPath);
       check(
         'Decrypted backup contains every application table',
-        decrypted.metadata.format === 'rcms_full_snapshot_v2' &&
+        decrypted.metadata.format === 'rcms_full_snapshot_v3' &&
           ['users', 'cases', 'judgments', 'audit_logs'].every((t) => decrypted.metadata.tables.some((x) => x.name === t)),
         `tables=${decrypted.tables.length}`
       );
@@ -382,6 +385,44 @@ async function main() {
       check('Restore drill leaves no throwaway database behind', Number(leftover.rows[0]?.c ?? -1) === 0, `leftover=${leftover.rows[0]?.c}`);
       check('Backup retention policy is applied after creation', Array.isArray(backup.body?.retention?.deleted), `deleted=${backup.body?.retention?.deleted?.length ?? 'n/a'}`);
       check('Restored database name matches the source database expectation', typeof getDatabaseName() === 'string' && getDatabaseName().length > 0, getDatabaseName());
+      const docBlobs = decrypted.documents ?? [];
+      check(
+        'Backup payload embeds document bytes with SHA-256 (files, not just metadata)',
+        docBlobs.length > 0 &&
+          docBlobs.every((d) => d.size_bytes > 0 && /^[0-9a-f]{64}$/.test(d.sha256)) &&
+          docBlobs.every((d) => crypto.createHash('sha256').update(Buffer.from(d.content_base64, 'base64')).digest('hex') === d.sha256),
+        `documents=${docBlobs.length} bytes=${decrypted.metadata.document_bytes}`
+      );
+
+      // Off-host copy: a second backup written to a separate directory, local copy deleted,
+      // then restored FROM THE OFF-HOST ARTEFACT.
+      const offhost = fs.mkdtempSync(path.join(os.tmpdir(), 'rcms-offhost-'));
+      process.env.RCMS_BACKUP_OFFHOST_DIR = offhost;
+      const offhostBackup = await admin.req('POST', '/api/v1/settings/backups');
+      const offhostName = String(offhostBackup.body?.backup?.filename ?? '');
+      const offhostPath = path.join(offhost, offhostName);
+      const localPath = path.join(config.storage.backupsDir, offhostName);
+      const offhostFileExists = fs.existsSync(offhostPath);
+      const offhostHash = offhostFileExists ? crypto.createHash('sha256').update(fs.readFileSync(offhostPath)).digest('hex') : '';
+      const localDeleted = fs.existsSync(localPath);
+      if (localDeleted) fs.unlinkSync(localPath);
+      check(
+        'Backup is copied off-host with a matching SHA-256 and the local artefact can be removed',
+        offhostBackup.status === 201 && offhostBackup.body?.offhost?.verified === true && offhostFileExists && offhostHash === offhostBackup.body?.backup?.sha256_hash,
+        `file=${offhostName} offhost=${offhostFileExists}`
+      );
+      const offhostDrill = await runRestoreDrill(getOwnerPool(), offhostPath);
+      check(
+        'Restore from the off-host backup reproduces database rows AND document files',
+        offhostDrill.mismatches.length === 0 &&
+          offhostDrill.documents.mismatches.length === 0 &&
+          offhostDrill.documents.restored_count === offhostDrill.documents.source_count &&
+          offhostDrill.documents.restored_count > 0 &&
+          offhostDrill.documents.bytes > 0,
+        `db_mismatches=${offhostDrill.mismatches.length} docs=${offhostDrill.documents.restored_count}/${offhostDrill.documents.source_count} bytes=${offhostDrill.documents.bytes}`
+      );
+      delete process.env.RCMS_BACKUP_OFFHOST_DIR;
+      fs.rmSync(offhost, { recursive: true, force: true });
     }
 
 
@@ -734,6 +775,7 @@ async function main() {
 
     // 18. Production-readiness security audit regressions
     const regionWideCases = (await chief.req('GET', '/api/v1/cases?limit=200')).body?.cases ?? [];
+    const districtCaseForPolicy = regionWideCases.find((c: any) => c.court_id === courts.find((x: any) => x.court_level === 'district_court')?.id);
     const regionalCourtRow = courts.find((c: any) => c.court_level === 'regional_court');
     const districtCourtRow = courts.find((c: any) => c.court_level === 'district_court');
     const regionalPublicCase = regionWideCases.find(
@@ -783,6 +825,43 @@ async function main() {
         Number(clerkDashScoped.body?.stats?.total_cases ?? -1) === clerkReportTotal,
       `dashboard=${clerkDashScoped.body?.stats?.total_cases} report=${clerkReportTotal}`
     );
+    // 18a3. Approved regional-oversight policy: System Administrator + Records Officer
+    const adminCrossDetail = await admin.req('GET', `/api/v1/cases/${districtCaseForPolicy?.id ?? regionalPublicCase?.id}`);
+    check('System Administrator has region-wide case read access (policy)', adminCrossDetail.status === 200, `got ${adminCrossDetail.status}`);
+    const recordsCrossDetail = await records.req('GET', `/api/v1/cases/${districtCaseForPolicy?.id ?? regionalPublicCase?.id}`);
+    check('Records Officer has region-wide case read access (policy)', recordsCrossDetail.status === 200, `got ${recordsCrossDetail.status}`);
+    const confidentialAny = regionWideCases.find((c: any) => c.confidentiality_level === 'confidential');
+    if (confidentialAny) {
+      const adminSealed = await admin.req('GET', `/api/v1/cases/${confidentialAny.id}`);
+      const recordsSealed = await records.req('GET', `/api/v1/cases/${confidentialAny.id}`);
+      check(
+        'Regional read oversight does NOT unlock sealed judicial cases (separation of duties)',
+        adminSealed.status === 403 && recordsSealed.status === 403,
+        `admin=${adminSealed.status} records=${recordsSealed.status}`
+      );
+    }
+    const recordsJudgmentAttempt = await records.req('POST', '/api/v1/judgments', {
+      case_id: regionalPublicCase?.id,
+      judgment_type: 'final',
+      title_so: 'Xukun aan la ogolayn (DEMO)',
+      title_en: 'Unauthorized judgment attempt (DEMO)',
+      legal_basis_so: 'Tijaabo (DEMO).',
+      legal_basis_en: 'Test (DEMO).',
+      decision_so: 'Tijaabo (DEMO).',
+      decision_en: 'Test (DEMO).',
+      presiding_judge_id: judgeMe.body?.user?.id,
+    });
+    check('Records Officer still cannot record judicial decisions (403)', recordsJudgmentAttempt.status === 403, `got ${recordsJudgmentAttempt.status}`);
+    const healthLive = await makeClient(base).req('GET', '/api/v1/health');
+    check(
+      'Health reports the restricted runtime role with least privilege',
+      healthLive.status === 200 &&
+        healthLive.body?.runtime_role?.role === 'rcms_app_runtime' &&
+        healthLive.body?.runtime_role?.least_privilege === true &&
+        healthLive.body?.runtime_role?.superuser === false,
+      `role=${healthLive.body?.runtime_role?.role} lp=${healthLive.body?.runtime_role?.least_privilege}`
+    );
+
     const clerkCrossHearings = await clerk.req('GET', `/api/v1/hearings?court_id=${encodeURIComponent(regionalCourtRow.id)}`);
     const clerkCrossHearingRows: any[] = clerkCrossHearings.body?.hearings ?? [];
     check(
@@ -951,6 +1030,45 @@ async function main() {
     check('audit_logs DELETE is blocked by the database (append-only trigger)', auditDeleteBlocked);
     const chainAfter = await admin.req('POST', '/api/v1/audit-logs/verify-chain');
     check('Audit hash chain still verifies after blocked tampering', chainAfter.status === 200 && chainAfter.body?.verification?.valid === true);
+
+    // 18c2. Signed audit export (external SIEM hand-off)
+    const exportRes = await admin.req('GET', '/api/v1/audit-logs/export?format=json&limit=50000');
+    const exportPkg = exportRes.body as AuditExportPackage;
+    const exportVerification = exportPkg?.manifest ? verifyAuditExport(exportPkg) : { valid: false, errors: ['no manifest'] };
+    check(
+      'Audit export carries a valid HMAC signature and complete hash chain',
+      exportRes.status === 200 &&
+        exportPkg.manifest.chain_verified === true &&
+        exportPkg.manifest.entry_count > 0 &&
+        exportVerification.valid === true,
+      `entries=${exportPkg?.manifest?.entry_count} errors=${exportVerification.errors.join(',')}`
+    );
+    const tamperedExport = JSON.parse(JSON.stringify(exportPkg)) as AuditExportPackage;
+    tamperedExport.entries[0].action = 'TAMPERED_ACTION';
+    const tamperedVerification = verifyAuditExport(tamperedExport);
+    const tamperedManifest = JSON.parse(JSON.stringify(exportPkg)) as AuditExportPackage;
+    tamperedManifest.manifest.chain_head = 'f'.repeat(64);
+    const manifestVerification = verifyAuditExport(tamperedManifest);
+    check(
+      'Tampering with exported entries or the manifest is detected (payload, chain, signature)',
+      tamperedVerification.valid === false &&
+        tamperedVerification.payloadValid === false &&
+        tamperedVerification.chainValid === false &&
+        manifestVerification.valid === false &&
+        manifestVerification.signatureValid === false,
+      `entry_errors=${tamperedVerification.errors.length} manifest_sig=${manifestVerification.signatureValid}`
+    );
+    const ndjsonRes = await admin.req('GET', '/api/v1/audit-logs/export?format=ndjson&limit=50000');
+    const ndjsonLines = ndjsonRes.text.split('\n').filter(Boolean);
+    const clerkExport = await clerk.req('GET', '/api/v1/audit-logs/export');
+    check(
+      'NDJSON export streams one signed entry per line and is restricted to audit readers',
+      ndjsonRes.status === 200 &&
+        ndjsonLines.length === Number(ndjsonRes.headers?.['x-rcms-audit-entry-count'] ?? -1) &&
+        Boolean(ndjsonRes.headers?.['x-rcms-audit-signature']) &&
+        clerkExport.status === 403,
+      `lines=${ndjsonLines.length} count=${ndjsonRes.headers?.['x-rcms-audit-entry-count']} clerk=${clerkExport.status}`
+    );
 
     // 18d. Case numbering under concurrent registration
     const concurrentCreates = await Promise.all(

@@ -40,6 +40,7 @@ export const config = {
     encryptionKey: process.env.RCMS_BACKUP_ENCRYPTION_KEY || 'rcms-demo-backup-key-change-in-production',
     retentionDays: Number(process.env.RCMS_BACKUP_RETENTION_DAYS || 30),
     maxFiles: Number(process.env.RCMS_BACKUP_MAX_FILES || 30),
+    offhostDir: process.env.RCMS_BACKUP_OFFHOST_DIR || '',
   },
   sessionCookieName: 'rcms_session',
   sessionTtlHours: Number(process.env.SESSION_TTL_HOURS || 8),

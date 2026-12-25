@@ -220,10 +220,25 @@ settingsRouter.post('/backups', requirePermission('backup:create'), async (req: 
       entityType: 'backup',
       entityId: backup.id,
       outcome: 'SUCCESS',
-      details: { filename, backupType, encrypted: true, sha256: written.sha256, sizeBytes: written.bytes, retentionDeleted: retention.deleted.length },
+      details: {
+        filename,
+        backupType,
+        encrypted: true,
+        sha256: written.sha256,
+        sizeBytes: written.bytes,
+        retentionDeleted: retention.deleted.length,
+        offhostPath: written.offhostPath,
+        offhostVerified: written.offhostVerified,
+      },
       req,
     });
-    res.status(201).json({ backup, encryption: 'aes-256-gcm', retention, storage: getStorageMetrics() });
+    res.status(201).json({
+      backup,
+      encryption: 'aes-256-gcm',
+      offhost: { configured: Boolean(written.offhostPath), path: written.offhostPath, verified: written.offhostVerified },
+      retention,
+      storage: getStorageMetrics(),
+    });
   } catch (err) {
     next(err);
   }

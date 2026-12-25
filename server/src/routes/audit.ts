@@ -2,6 +2,7 @@ import { Router, type Request, type Response, type NextFunction } from 'express'
 import { requireAuth, requirePermission } from '../middleware/auth.js';
 import { getPool } from '../db/postgres.js';
 import { recordAuditEvent, verifyAuditChain } from '../security/audit.js';
+import { buildAuditExport } from '../security/auditExport.js';
 
 export const auditRouter = Router();
 auditRouter.use(requireAuth);
@@ -63,6 +64,54 @@ auditRouter.get('/', requirePermission('audit:view'), async (req: Request, res: 
       [...params, limit, offset]
     );
     res.json({ logs: resDb.rows.map(mapAudit), total: Number(totalRes.rows[0].c), limit, offset });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * GET /audit-logs/export — signed, SIEM-ready audit export.
+ *
+ * `format=json` returns entries + manifest (default); `format=ndjson` streams the canonical
+ * entry lines and exposes the manifest through response headers. The HMAC signature uses
+ * RCMS_AUDIT_SECRET and covers the payload SHA-256, id range and chain head.
+ */
+auditRouter.get('/export', requirePermission('audit:view'), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const pool = getPool();
+    const limit = Math.min(Math.max(parseInt(String(req.query.limit ?? '50000'), 10) || 50000, 1), 100000);
+    const rows = await pool.query('SELECT * FROM audit_logs ORDER BY id ASC LIMIT $1', [limit]);
+    const pkg = buildAuditExport(rows.rows);
+    await recordAuditEvent({
+      actorId: req.user!.id,
+      actorUsername: req.user!.username,
+      actorRole: req.user!.role,
+      action: 'AUDIT_EXPORTED',
+      entityType: 'audit_log',
+      entityId: null,
+      outcome: 'SUCCESS',
+      details: {
+        format: pkg.manifest.format,
+        first_id: pkg.manifest.first_id,
+        last_id: pkg.manifest.last_id,
+        entry_count: pkg.manifest.entry_count,
+        payload_sha256: pkg.manifest.payload_sha256,
+        signature: pkg.manifest.signature,
+        chain_verified: pkg.manifest.chain_verified,
+      },
+      req,
+    });
+    res.setHeader('X-RCMS-Audit-Chain-Head', pkg.manifest.chain_head);
+    res.setHeader('X-RCMS-Audit-Signature', pkg.manifest.signature);
+    res.setHeader('X-RCMS-Audit-Payload-SHA256', pkg.manifest.payload_sha256);
+    res.setHeader('X-RCMS-Audit-Entry-Count', String(pkg.manifest.entry_count));
+    if (req.query.format === 'ndjson') {
+      res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="rcms-audit-${Date.now()}.ndjson"`);
+      res.send(pkg.entries.map((e) => JSON.stringify(e)).join('\n'));
+      return;
+    }
+    res.json(pkg);
   } catch (err) {
     next(err);
   }

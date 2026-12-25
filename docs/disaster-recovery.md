@@ -7,10 +7,11 @@ Applies to the RCMS PostgreSQL 16 database (`rcms_sool`) and the document store
 
 | Property | Value |
 | --- | --- |
-| Mechanism | Full logical snapshot of **every** `public` table (including credential hashes) or native `pg_dump` custom archive when a `pg_dump` binary is available |
+| Mechanism | `rcms_full_snapshot_v3`: every `public` table (including credential hashes) **plus every document's bytes, size and SHA-256**; native `pg_dump` custom archive when a `pg_dump` binary is available |
 | Encryption | AES-256-GCM, key derived with scrypt from `RCMS_BACKUP_ENCRYPTION_KEY`; file header `RCMSBK01` |
 | Integrity | SHA-256 of the **ciphertext** is stored in `backup_records.sha256_hash` and returned by the API |
 | Location | `RCMS_BACKUPS_DIR` (default `data/storage/backups`), files `rcms-sool-<timestamp>.snapshot.json.enc`, mode `0600` |
+| Off-host copy | When `RCMS_BACKUP_OFFHOST_DIR` is set, each encrypted artefact is copied there, chmod 0600, and the copy's SHA-256 verified before the API reports success |
 | Retention | `RCMS_BACKUP_RETENTION_DAYS` (default 30 days) and `RCMS_BACKUP_MAX_FILES` (default 30); applied after every successful backup |
 | Trigger | `POST /api/v1/settings/backups` (permission `backup:create`, Chief Justice / System Administrator) |
 | Audit | Each backup emits a `BACKUP_CREATED` audit event with filename, SHA-256, size and retention deletions |
@@ -46,8 +47,12 @@ The integration suite performs a **real restore** on every run:
 1. Create a throwaway database `rcms_restore_drill_<timestamp>`.
 2. Apply migrations to it (same code version).
 3. Decrypt the latest backup and rehydrate every table in dependency order.
-4. Compare source/target row counts for all tables; any shortfall is a failure.
-5. Drop the throwaway database.
+4. Rehydrate every document byte into a temporary directory and verify each SHA-256.
+5. Compare source/target row counts and document counts; any shortfall is a failure.
+6. Drop the throwaway database and delete the temporary document directory.
+
+The integration suite additionally deletes the local backup artefact and restores **from the
+off-host copy**, proving the DR path does not depend on the primary backup directory.
 
 ```bash
 npm test          # section 16b: "Encrypted backup restores into a fresh database (row counts match)"
@@ -78,9 +83,10 @@ migration or infrastructure change to reduce RPO to minutes.
    (it targets an explicitly named database and verifies row counts).
 5. **Provision the least-privilege runtime role** (done automatically at startup):
    `RCMS_APP_DB_PASSWORD`, `RCMS_DB_RUNTIME_ROLE`, `RCMS_RUNTIME_DATABASE_URL`.
-6. **Restore documents** from the off-host copy of `data/storage/documents`, then verify each
-   `case_documents.sha256_hash` (the app exposes per-document verification; a mismatch means
-   the file copy is corrupt and must be re-pulled).
+6. **Documents are inside the encrypted backup** (`rcms_full_snapshot_v3`). The restore service
+   writes them to the document directory and verifies each SHA-256. If an older database-only
+   artefact is used, restore documents from the off-host copy and verify each
+   `case_documents.sha256_hash` before opening the system.
 7. **Verify the audit hash chain**: `POST /api/v1/audit-logs/verify-chain` must report
    `valid: true`. Do not open the system to users if the chain is broken — preserve the
    restored copy for forensics.
@@ -95,4 +101,4 @@ migration or infrastructure change to reduce RPO to minutes.
 | Encryption key unavailable | Stop. Recover the escrowed key. Do not attempt to rebuild a key — GCM ciphertext is unrecoverable without it. |
 | Restore row-count mismatch | Keep the throwaway database, inspect the failing table, re-run from the last known-good backup. Never point the app at a partially restored database. |
 | Audit chain invalid after restore | Treat as tampering/data loss: preserve evidence, do not run the app, escalate to the Chief Justice and System Administrator. |
-| Storage/documents lost | Cases and metadata survive in the database; documents must come from the off-host copy and be hash-verified. |
+| Storage/documents lost | Recover document bytes from the latest encrypted backup (they are embedded) or the off-host document copy; every hash is verified during restore. |

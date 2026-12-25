@@ -12,6 +12,7 @@ let pool: pg.Pool | null = null;
 let ownerPool: pg.Pool | null = null;
 let databaseName = '';
 let runtimeRoleActive = false;
+let runtimeProfile: import('./runtimeRole.js').RuntimeRoleInfo | null = null;
 let embeddedPort = config.embeddedPg.port;
 let embeddedInstance: { stop: () => Promise<void> } | null = null;
 let usingEmbedded = false;
@@ -196,7 +197,8 @@ export async function activateRuntimeRole(): Promise<ReturnType<typeof inspectRu
   }
   if (!config.database.enableRuntimeRole) {
     console.warn('[RCMS] Runtime least-privilege role disabled via RCMS_DISABLE_RUNTIME_ROLE=true.');
-    return inspectRuntimeRole(pool);
+    runtimeProfile = await inspectRuntimeRole(pool);
+    return runtimeProfile;
   }
   const role = await ensureRuntimeRole(ownerPool, databaseName || 'postgres');
 
@@ -211,7 +213,8 @@ export async function activateRuntimeRole(): Promise<ReturnType<typeof inspectRu
       );
     }
     console.warn('[RCMS] RCMS_RUNTIME_DATABASE_URL not set — keeping DATABASE_URL connection (development only).');
-    return inspectRuntimeRole(pool);
+    runtimeProfile = await inspectRuntimeRole(pool);
+    return runtimeProfile;
   } else {
     runtime = new Pool({
       host: '127.0.0.1',
@@ -231,6 +234,7 @@ export async function activateRuntimeRole(): Promise<ReturnType<typeof inspectRu
   // The owner pool stays open for explicit maintenance operations only (never request
   // handlers); it is closed on shutdown.
   const info = await assertRuntimeLeastPrivilege(runtime);
+  runtimeProfile = info;
   console.log(`[RCMS] Runtime least-privilege role active: ${info.role} (superuser=${info.superuser}, ownsTables=${info.tableOwner})`);
   return info;
 }
@@ -245,6 +249,7 @@ export async function closeDatabase(): Promise<void> {
     ownerPool = null;
   }
   runtimeRoleActive = false;
+  runtimeProfile = null;
   if (embeddedInstance && usingEmbedded) {
     try {
       await embeddedInstance.stop();
@@ -254,4 +259,9 @@ export async function closeDatabase(): Promise<void> {
     embeddedInstance = null;
     usingEmbedded = false;
   }
+}
+
+/** Least-privilege profile of the live application connection (null before activation). */
+export function getRuntimeProfile(): import('./runtimeRole.js').RuntimeRoleInfo | null {
+  return runtimeProfile;
 }

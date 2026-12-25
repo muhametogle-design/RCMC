@@ -7,3 +7,7 @@ client/tsconfig.tsbuildinfo
 *.log
 .env
 .DS_Store
+
+# Playwright artifacts
+test-results/
+playwright-report/
