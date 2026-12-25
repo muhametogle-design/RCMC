@@ -1,0 +1,95 @@
+RCMS staging-parity verifier
+date_utc: 2026-12-25T16:15:54Z
+target: http://127.0.0.1:3020 (local HTTP smoke; production deployment requires HTTPS)
+database: rcms_staging on dedicated PostgreSQL 16.16, NODE_ENV=production, RCMS_ENABLE_DEMO_MODE=false
+
+PASS  Staging URL uses HTTPS — http://127.0.0.1:3020
+PASS  No DEMO accounts in the staging database — demo_users=0
+PASS  rcms_app_runtime exists with LOGIN and no superuser/createdb/createrole/bypassrls/inherit — {"rolcanlogin":true,"rolsuper":false,"rolcreatedb":false,"rolcreaterole":false,"rolbypassrls":false,"rolinherit":false}
+PASS  Runtime role owns no application tables — owned_tables=0
+PASS  Runtime role cannot UPDATE/DELETE/TRUNCATE/TRIGGER audit_logs — {"upd":false,"del":false,"trunc":false,"trg":false}
+PASS  DEMO quick-login policy absent or disabled — absent
+PASS  Health endpoint is OK — status=200
+PASS  Health reports DEMO mode disabled — demo_data=false
+PASS  Health reports the restricted runtime role — {"role":"rcms_app_runtime","least_privilege":true,"superuser":false,"owns_tables":false}
+PASS  Shared DEMO credentials are rejected — status=401
+PASS  UAT account can sign in — status=200
+PASS  Session cookie is HttpOnly, Secure and SameSite — rcms_session=<redacted>; Max-Age=28800; Path=/; Expires=Sat, 26 Dec 2026 00:15:54 GMT; HttpOnly; Secure; SameSite=Lax
+PASS  Configured staging origin is allowed by CORS — http://127.0.0.1:3020
+PASS  Unknown origin is not reflected by CORS — null
+{
+  "checks": [
+    {
+      "name": "Staging URL uses HTTPS",
+      "pass": true,
+      "detail": "http://127.0.0.1:3020"
+    },
+    {
+      "name": "No DEMO accounts in the staging database",
+      "pass": true,
+      "detail": "demo_users=0"
+    },
+    {
+      "name": "rcms_app_runtime exists with LOGIN and no superuser/createdb/createrole/bypassrls/inherit",
+      "pass": true,
+      "detail": "{\"rolcanlogin\":true,\"rolsuper\":false,\"rolcreatedb\":false,\"rolcreaterole\":false,\"rolbypassrls\":false,\"rolinherit\":false}"
+    },
+    {
+      "name": "Runtime role owns no application tables",
+      "pass": true,
+      "detail": "owned_tables=0"
+    },
+    {
+      "name": "Runtime role cannot UPDATE/DELETE/TRUNCATE/TRIGGER audit_logs",
+      "pass": true,
+      "detail": "{\"upd\":false,\"del\":false,\"trunc\":false,\"trg\":false}"
+    },
+    {
+      "name": "DEMO quick-login policy absent or disabled",
+      "pass": true,
+      "detail": "absent"
+    },
+    {
+      "name": "Health endpoint is OK",
+      "pass": true,
+      "detail": "status=200"
+    },
+    {
+      "name": "Health reports DEMO mode disabled",
+      "pass": true,
+      "detail": "demo_data=false"
+    },
+    {
+      "name": "Health reports the restricted runtime role",
+      "pass": true,
+      "detail": "{\"role\":\"rcms_app_runtime\",\"least_privilege\":true,\"superuser\":false,\"owns_tables\":false}"
+    },
+    {
+      "name": "Shared DEMO credentials are rejected",
+      "pass": true,
+      "detail": "status=401"
+    },
+    {
+      "name": "UAT account can sign in",
+      "pass": true,
+      "detail": "status=200"
+    },
+    {
+      "name": "Session cookie is HttpOnly, Secure and SameSite",
+      "pass": true,
+      "detail": "rcms_session=<redacted>; Max-Age=28800; Path=/; Expires=Sat, 26 Dec 2026 00:15:54 GMT; HttpOnly; Secure; SameSite=Lax"
+    },
+    {
+      "name": "Configured staging origin is allowed by CORS",
+      "pass": true,
+      "detail": "http://127.0.0.1:3020"
+    },
+    {
+      "name": "Unknown origin is not reflected by CORS",
+      "pass": true,
+      "detail": "null"
+    }
+  ],
+  "passed": 14,
+  "total": 14
+}

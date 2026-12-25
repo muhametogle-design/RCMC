@@ -1,0 +1,12 @@
+Production start against a database containing DEMO accounts — expected refusal
+date_utc: 2026-12-25T16:08:52Z
+database: rcms_demo_guard (DEMO seed present), NODE_ENV=production, RCMS_ENABLE_DEMO_MODE=false
+
+[RCMS] PostgreSQL connected (external): PostgreSQL 16.16 on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 7.5.0-3ubuntu1~18.04) 7.5.0, 64-bit
+[RCMS] Database migrations applied.
+[RCMS] Demo seed: already present — DEMO mode disabled (RCMS_ENABLE_DEMO_MODE != true).
+[RCMS] Fatal startup error: Error: Refusing to start in production with 7 DEMO account(s). Remove the demo seed and provision real accounts with unique credentials.
+    at assertNoDemoDataInProduction (file:///home/user/RCMC/server/dist/db/seed.js:1116:15)
+    at process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+    at async main (file:///home/user/RCMC/server/dist/index.js:18:5)
+exit=1

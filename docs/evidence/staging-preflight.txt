@@ -1,0 +1,14 @@
+RCMS staging preflight — remote branch provenance
+date_utc: 2026-12-25T16:10:05Z
+
+$ git ls-remote origin refs/heads/arena/9601a3ea-rcmc
+c48895f2a2c14c12aab2eec40e9685d9c5886c90	refs/heads/arena/9601a3ea-rcmc
+
+$ git cat-file -t c48895f
+commit
+
+$ git merge-base --is-ancestor c48895f origin/arena/9601a3ea-rcmc && echo 'c48895f is contained in the remote branch'
+c48895f is contained in the remote branch
+
+$ gh pr view 2 --json number,state,headRefOid
+{"headRefOid":"c48895f2a2c14c12aab2eec40e9685d9c5886c90","number":2,"state":"OPEN"}

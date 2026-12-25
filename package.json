@@ -1,0 +1,40 @@
+{
+  "name": "rcms-sool",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Regional Court Management System (RCMS) \u2014 Sool Region, Somalia",
+  "workspaces": [
+    "shared",
+    "server",
+    "client"
+  ],
+  "scripts": {
+    "build": "npm run build -w shared && npm run build -w client && npm run build -w server",
+    "start": "NODE_ENV=production node server/dist/index.js",
+    "dev": "tsx watch server/src/index.ts",
+    "db:migrate": "tsx server/src/db/cli-migrate.ts",
+    "db:seed": "tsx server/src/db/cli-seed.ts",
+    "test": "tsx server/src/tests/integration.test.ts",
+    "test:e2e": "playwright test --config e2e/playwright.config.ts",
+    "db:restore-drill": "tsx scripts/restore-drill.ts",
+    "validate:multi": "node scripts/validation/multi-instance.mjs",
+    "validate:migration": "tsx scripts/validation/migration-recovery.mts",
+    "verify:audit-export": "tsx scripts/verify-audit-export.ts",
+    "db:backup": "node server/dist/cli-backup.js",
+    "db:restore": "node server/dist/cli-restore.js",
+    "staging:provision": "node server/dist/cli-provision-uat.js",
+    "staging:verify": "node server/dist/cli-verify-staging.js"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.66.1",
+    "@sparticuz/chromium": "^138.0.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  },
+  "overrides": {
+    "@types/express": "^4.17.21",
+    "@types/express-serve-static-core": "^4.19.0",
+    "@types/serve-static": "^1.15.0",
+    "@types/send": "^0.17.4"
+  }
+}

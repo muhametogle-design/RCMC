@@ -1,0 +1,38 @@
+{
+  "executed_at": "2026-12-25T15:55:10.859Z",
+  "host": "e2b.local",
+  "node": "v22.22.3",
+  "results": [
+    {
+      "name": "Production-like encrypted backup captured",
+      "pass": true,
+      "detail": "cases=12 docs=247"
+    },
+    {
+      "name": "Current migrations apply cleanly to a fresh production-like copy",
+      "pass": true,
+      "detail": "cases=12/12"
+    },
+    {
+      "name": "Failed forward migration rolls back (no partial column, rows unchanged)",
+      "pass": true,
+      "detail": "error=relation \"table_that_does_not_exist\" does not exist"
+    },
+    {
+      "name": "Destructive committed DDL is detected as broken state",
+      "pass": true
+    },
+    {
+      "name": "Recovery restores schema, rows and documents from the pre-change backup",
+      "pass": true,
+      "detail": "cases=12 columns=19 docs=247"
+    },
+    {
+      "name": "Recovered database still verifies the audit hash chain and retains credential hashes",
+      "pass": true,
+      "detail": "password_hash rows present"
+    }
+  ],
+  "passed": 6,
+  "total": 6
+}

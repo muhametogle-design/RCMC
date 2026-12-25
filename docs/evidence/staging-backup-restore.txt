@@ -1,0 +1,133 @@
+RCMS staging backup + restore drill (local parity run, not Docker)
+date_utc: 2026-12-25T16:12:56Z
+
+$ node server/dist/cli-backup.js
+{"ok":true,"artifact":"/tmp/rcms-staging-storage/backups/rcms-sool-2026-12-25T16-12-53-833Z.snapshot.json.enc","filename":"rcms-sool-2026-12-25T16-12-53-833Z.snapshot.json.enc","bytes":22934,"sha256":"89fd0f5523ef1590777e7e4a918fd0dbd1a90064ca654365a6059d77a4cecc0a","offhost_path":"/tmp/rcms-staging-offhost/rcms-sool-2026-12-25T16-12-53-833Z.snapshot.json.enc","offhost_verified":true,"tables":21,"rows":30,"documents":1,"document_bytes":1000,"retention_deleted":0,"created_at":"2026-12-25T16:12:53.912Z"}
+
+$ node server/dist/cli-restore.js <artifact> --database rcms_staging_rollback_docs --documents-dir /tmp/rcms-staging-rollback-docs2
+[RCMS] Security hardening applied: audit_logs is append-only at the database level.
+{
+  "ok": true,
+  "target_database": "rcms_staging_rollback_docs",
+  "schema_version": "004_runtime_hardening",
+  "tables": [
+    {
+      "table": "courts",
+      "source_rows": 7,
+      "restored_rows": 7
+    },
+    {
+      "table": "users",
+      "source_rows": 8,
+      "restored_rows": 8
+    },
+    {
+      "table": "cases",
+      "source_rows": 1,
+      "restored_rows": 1
+    },
+    {
+      "table": "case_confidential_access",
+      "source_rows": 0,
+      "restored_rows": 0
+    },
+    {
+      "table": "case_documents",
+      "source_rows": 1,
+      "restored_rows": 1
+    },
+    {
+      "table": "hearings",
+      "source_rows": 0,
+      "restored_rows": 0
+    },
+    {
+      "table": "judgments",
+      "source_rows": 0,
+      "restored_rows": 0
+    },
+    {
+      "table": "appeals",
+      "source_rows": 0,
+      "restored_rows": 0
+    },
+    {
+      "table": "supreme_court_referrals",
+      "source_rows": 0,
+      "restored_rows": 0
+    },
+    {
+      "table": "digital_archives",
+      "source_rows": 0,
+      "restored_rows": 0
+    },
+    {
+      "table": "system_settings",
+      "source_rows": 0,
+      "restored_rows": 0
+    },
+    {
+      "table": "backup_records",
+      "source_rows": 0,
+      "restored_rows": 0
+    },
+    {
+      "table": "audit_logs",
+      "source_rows": 6,
+      "restored_rows": 6
+    },
+    {
+      "table": "schema_migrations",
+      "source_rows": 4,
+      "restored_rows": 4
+    },
+    {
+      "table": "appeal_transfers",
+      "source_rows": 0,
+      "restored_rows": 0
+    },
+    {
+      "table": "case_assignments",
+      "source_rows": 0,
+      "restored_rows": 0
+    },
+    {
+      "table": "case_closures",
+      "source_rows": 0,
+      "restored_rows": 0
+    },
+    {
+      "table": "case_reviews",
+      "source_rows": 0,
+      "restored_rows": 0
+    },
+    {
+      "table": "case_workflow_events",
+      "source_rows": 0,
+      "restored_rows": 0
+    },
+    {
+      "table": "judgment_revisions",
+      "source_rows": 0,
+      "restored_rows": 0
+    },
+    {
+      "table": "user_sessions",
+      "source_rows": 3,
+      "restored_rows": 3
+    }
+  ],
+  "mismatches": [],
+  "documents": {
+    "source_count": 1,
+    "restored_count": 1,
+    "bytes": 1000,
+    "mismatches": []
+  },
+  "documents_dir": "/tmp/rcms-staging-rollback-docs2",
+  "rollback_env": {
+    "DATABASE_URL": "postgres://<owner>:<password>@<host>:5432/rcms_staging_rollback_docs",
+    "RCMS_RUNTIME_DATABASE_URL": "postgres://rcms_app_runtime:<runtime-password>@<host>:5432/rcms_staging_rollback_docs",
+    "RCMS_DOCUMENTS_DIR": "/tmp/rcms-staging-rollback-docs2"
+  }
+}

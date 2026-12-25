@@ -1,0 +1,83 @@
+name: Browser E2E (Chromium)
+
+permissions:
+  contents: read
+
+concurrency:
+  group: browser-e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - arena/9601a3ea-rcmc
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  playwright:
+    name: Playwright — four court levels
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build shared, client and server
+        run: npm run build
+
+      - name: Install Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: Start RCMS (embedded PostgreSQL, DEMO seed)
+        env:
+          PGDATA_DIR: ${{ runner.temp }}/pgdata
+          EMBEDDED_PG_PORT: '55432'
+          PORT: '3000'
+          NODE_ENV: development
+        run: |
+          nohup node server/dist/index.js > "$RUNNER_TEMP/server.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/server.pid"
+          for i in $(seq 1 90); do
+            if curl -fsS http://127.0.0.1:3000/api/v1/health > "$RUNNER_TEMP/health.json"; then
+              echo "server ready after ${i}s"
+              cat "$RUNNER_TEMP/health.json"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "server did not become healthy" >&2
+          cat "$RUNNER_TEMP/server.log" >&2
+          exit 1
+
+      - name: Run Playwright suite
+        env:
+          E2E_BASE_URL: http://127.0.0.1:3000
+          E2E_DEMO_PASSWORD: Demo@RCMS2026!
+        run: npx playwright test --config e2e/playwright.config.ts
+
+      - name: Upload Playwright artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-artifacts
+          path: |
+            test-results
+            playwright-report
+            ${{ runner.temp }}/server.log
+            ${{ runner.temp }}/health.json
+          if-no-files-found: ignore
+
+      - name: Stop server
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/server.pid" ]; then kill "$(cat "$RUNNER_TEMP/server.pid")" 2>/dev/null || true; fi

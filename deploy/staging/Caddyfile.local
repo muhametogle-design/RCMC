@@ -1,0 +1,12 @@
+# Local smoke test only: self-signed certificate for https://localhost.
+# Use docker-compose.local.yml, never a public staging deployment.
+https://localhost {
+	tls internal
+	encode zstd gzip
+	reverse_proxy app:3000
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		-Server
+	}
+}
