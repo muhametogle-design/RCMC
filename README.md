@@ -16,7 +16,7 @@ Requirements: Node.js 22+, npm. (No system PostgreSQL needed — an embedded Pos
 npm install
 npm run build     # shared → client → server
 npm start         # unified production server on http://0.0.0.0:3000
-npm test          # automated RBAC/security/workflow integration suite (78 checks)
+npm test          # automated RBAC/security/workflow/audit integration suite (112 checks)
 ```
 
 Open the printed URL, sign in with a DEMO account (below). First boot creates the UTF-8 PostgreSQL cluster in `data/pgdata`, applies migrations, and seeds Sool Region DEMO DATA.
@@ -94,13 +94,17 @@ Cross-cutting: bilingual SOM/ENG UI (Somali default), audited denials, session r
 - **Restore-from-snapshot utility** for the JSON fallback backup format (native `pg_dump` restores directly).
 - **Horizontal scale-out** (shared-session store/rate limiter) and multi-instance audit ordering.
 - Print-optimized court forms, public case-tracking portal (intentionally absent — this is a staff system), and Somali terminology legal review.
+- **Court-scoped read isolation** for public/restricted records (sealed records are already denied) — current model is region-wide oversight; see `docs/security-audit.md` blocker 1.
+- **Least-privilege database role + WORM audit export**, automated backups with a **tested restore runbook**, MFA/SSO and a password reset/breach-check flow — see `docs/security-audit.md` §5.
 
 ## 5. Security limitations (honest list)
 
 - Demo secrets are code defaults when env vars are unset — **must** be rotated via `.env`/secret manager in production; demo accounts/password must never exist in production (seed is dev-only convenience).
 - Sessions ride on `SameSite=Lax` cookies; set `FORCE_SECURE_COOKIES=true` behind HTTPS. No MFA yet.
 - Passwords use `crypto.scrypt` (sound), but production should use Argon2id + HSM/KMS pepper.
-- Login throttle is in-memory per instance (DB lockout is authoritative); audit-chain serialization assumes a single writer instance.
+- Login throttle is in-memory per instance (DB lockout is authoritative); audit appends are serialized by a database advisory lock, so multiple instances keep a linear chain.
+- Audit tables are append-only via database triggers, but the application connects as the schema owner: production must use a least-privilege runtime role and an external/WORM audit export for true tamper resistance.
+- CORS is same-origin by default; additional trusted origins must be listed in `CORS_ALLOWED_ORIGINS`.
 - Backup fallback snapshots exclude password hashes and need the future restore utility; the embedded PG package ships no `pg_dump` in this environment.
 - This is an evaluation build: no penetration test, no DPIA, no legal sign-off has been performed. Do not load real records until §7 of `docs/architecture.md` is completed.
 
@@ -110,7 +114,14 @@ Cross-cutting: bilingual SOM/ENG UI (Somali default), audited denials, session r
 ```bash
 npm test
 ```
-Boots real PostgreSQL + API and runs 78 checks: health, login/lockout, session revocation, clerk denied sealed case (403 + list exclusion) vs judge access, admin/clerk judgment denial, judge record→revise→approve, courtroom/judge conflict (409) + conflict lookup, appeal hierarchy (400), Supreme Court creation denial (403), chief-only referrals, document upload/SHA-256/download + confidential-download denial, registrar review accept/return (+ mandatory reason, duplicate-accept 409, review history), judicial assignment (court-scope 400, duplicate 409, history), case closure (judicial-only 403, bilingual reason 400, duplicate 409, closed-case immutability 409), case workspace timeline aggregation, hearing attendance/adjournment rules + authorized next hearing, judgment revision history + approval scoping, appeal transfer hierarchy + history, archive search filters + confidential filtering, dashboard task queues, reports, settings/backup authorization, audit-chain verification, logout revocation.
+Boots real PostgreSQL + API and runs 112 checks: health, login/lockout, session revocation, clerk denied sealed case (403 + list exclusion) vs judge access, admin/clerk judgment denial, judge record→revise→approve, courtroom/judge conflict (409) + conflict lookup, appeal hierarchy (400), Supreme Court creation denial (403), chief-only referrals, document upload/SHA-256/download + confidential-download denial, registrar review accept/return (+ mandatory reason, duplicate-accept 409, review history), judicial assignment (court-scope 400, duplicate 409, history), case closure (judicial-only 403, bilingual reason 400, duplicate 409, closed-case immutability 409), case workspace timeline aggregation, hearing attendance/adjournment rules + authorized next hearing, judgment revision history + approval scoping, appeal transfer hierarchy + history, archive search filters + confidential filtering, dashboard task queues, reports, settings/backup authorization, audit-chain verification, logout revocation.
+
+Security-audit regressions (section 18): cross-court mutation isolation, user-administration privilege
+escalation, database-level audit immutability (UPDATE/DELETE/TRUNCATE blocked), concurrent case
+numbering, concurrent hearing double-booking and reschedules, CSRF `Sec-Fetch-Site`, CORS origin
+reflection, malformed-JSON handling, upload content spoofing, executable rejection, duplicate case-number
+backstop, archive court/confidential scope and migration idempotency. Full findings and remaining
+production blockers: [`docs/security-audit.md`](docs/security-audit.md).
 
 Frontend checks: `npx tsc -p client/tsconfig.json --noEmit` and `npm run build -w client` are clean; every button/form on the new pages calls an endpoint exercised by the suite above (no client-side-only actions). Browser automation is not available in this sandbox, so UI behaviour was verified by type-check/build + the API contract rather than pixel-level automation.
 

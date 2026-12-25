@@ -6,6 +6,7 @@ import { getPool } from '../db/postgres.js';
 import { hashPassword, validatePasswordStrength } from '../security/crypto.js';
 import { recordAuditEvent } from '../security/audit.js';
 import { isoDate } from '../security/guards.js';
+import { canCreateUserWithRole, canModifyUser, canMoveUserToCourt } from '../security/courtScope.js';
 
 export const usersRouter = Router();
 usersRouter.use(requireAuth);
@@ -41,6 +42,11 @@ usersRouter.get('/', requirePermission('users:view'), async (req: Request, res: 
       params.push(`%${q}%`);
       clauses.push(`(u.username ILIKE $${params.length} OR u.full_name_so ILIKE $${params.length} OR u.full_name_en ILIKE $${params.length} OR u.email ILIKE $${params.length})`);
     }
+    // Court-scoped staff only enumerate their own court's accounts.
+    if (!['system_admin', 'chief_justice'].includes(req.user!.role)) {
+      params.push(req.user!.court_id);
+      clauses.push(`u.court_id = $${params.length}`);
+    }
     const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
     const resDb = await pool.query(`${USER_SELECT_SQL} ${where} ORDER BY u.role, u.full_name_en ASC`, params);
     res.json({ users: resDb.rows.map(mapUser) });
@@ -49,11 +55,14 @@ usersRouter.get('/', requirePermission('users:view'), async (req: Request, res: 
   }
 });
 
-usersRouter.get('/judicial-officers', requirePermission('users:view'), async (_req: Request, res: Response, next: NextFunction) => {
+usersRouter.get('/judicial-officers', requirePermission('users:view'), async (req: Request, res: Response, next: NextFunction) => {
   try {
     const pool = getPool();
+    const scoped = !['system_admin', 'chief_justice'].includes(req.user!.role);
     const resDb = await pool.query(
-      `${USER_SELECT_SQL} WHERE u.role IN ('judge','chief_justice') AND u.status = 'active' ORDER BY u.full_name_en ASC`
+      `${USER_SELECT_SQL} WHERE u.role IN ('judge','chief_justice') AND u.status = 'active'
+       ${scoped ? 'AND u.court_id = $1' : ''} ORDER BY u.full_name_en ASC`,
+      scoped ? [req.user!.court_id] : []
     );
     res.json({ users: resDb.rows.map(mapUser) });
   } catch (err) {
@@ -72,6 +81,18 @@ usersRouter.post('/', requirePermission('users:create'), async (req: Request, re
     const strength = validatePasswordStrength(d.password);
     if (!strength.valid) {
       res.status(400).json({ error: 'WEAK_PASSWORD', message: strength.reason });
+      return;
+    }
+
+    if (!canCreateUserWithRole(req.user!, d.role, d.court_id ?? null)) {
+      await denyAndAudit(req, res, {
+        action: 'USER_CREATE_DENIED',
+        entityType: 'user',
+        entityId: null,
+        reason:
+          'You may not create an account with that role or in that court. Chief Justice/Judge accounts require the Chief Justice or System Administrator; court administrators may only create clerical accounts inside their own court.',
+        details: { requestedRole: d.role, requestedCourt: d.court_id ?? null, actorRole: req.user!.role, actorCourt: req.user!.court_id },
+      });
       return;
     }
 
@@ -154,6 +175,30 @@ usersRouter.patch('/:id', requirePermission('users:update'), async (req: Request
     const body = req.body ?? {};
     const isSelf = req.user!.id === String(target.id);
 
+    if (!canModifyUser(req.user!, { id: String(target.id), role: String(target.role), court_id: target.court_id ? String(target.court_id) : null })) {
+      await denyAndAudit(req, res, {
+        action: 'USER_UPDATE_DENIED',
+        entityType: 'user',
+        entityId: String(target.id),
+        reason:
+          'You may not modify this account. Chief Justice/Judge accounts require the Chief Justice or System Administrator, and court administrators may only manage accounts inside their own court.',
+        details: { targetRole: target.role, targetCourt: target.court_id ?? null, actorRole: req.user!.role, actorCourt: req.user!.court_id },
+      });
+      return;
+    }
+
+    if (body.court_id !== undefined && String(body.court_id ?? '') !== String(target.court_id ?? '')) {
+      if (!canMoveUserToCourt(req.user!, body.court_id ?? null)) {
+        await denyAndAudit(req, res, {
+          action: 'USER_UPDATE_DENIED',
+          entityType: 'user',
+          entityId: String(target.id),
+          reason: 'Only the Chief Justice or System Administrator may move an account to another court.',
+        });
+        return;
+      }
+    }
+
     // Field-level authorization
     if (body.role !== undefined && body.role !== target.role) {
       if (req.user!.role !== 'system_admin' && req.user!.role !== 'chief_justice') {
@@ -212,7 +257,7 @@ usersRouter.patch('/:id', requirePermission('users:update'), async (req: Request
       `UPDATE users SET ${updates.join(', ')}, updated_at = NOW() WHERE id = $${values.length} RETURNING id`,
       values
     );
-    if (body.status === 'suspended' || body.confidential_clearance === false || body.role !== undefined) {
+    if (body.status === 'suspended' || body.confidential_clearance === false || body.role !== undefined || body.court_id !== undefined) {
       await pool.query('UPDATE user_sessions SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL', [req.params.id]);
     }
     const fetched = await pool.query(`${USER_SELECT_SQL} WHERE u.id = $1`, [updated.rows[0].id]);

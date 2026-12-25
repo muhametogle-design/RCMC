@@ -122,6 +122,13 @@ export function csrfGuard(req: Request, res: Response, next: NextFunction): void
     next();
     return;
   }
+  // Browsers label the request context; reject anything explicitly cross-site even if a
+  // proxy stripped the Origin header.
+  const fetchSite = req.headers['sec-fetch-site'];
+  if (typeof fetchSite === 'string' && fetchSite === 'cross-site') {
+    res.status(403).json({ error: 'CSRF_MISMATCH', message: 'Cross-site request rejected.' });
+    return;
+  }
   const origin = req.headers.origin;
   if (origin) {
     try {

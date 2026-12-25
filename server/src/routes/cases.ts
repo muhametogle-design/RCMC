@@ -2,6 +2,13 @@ import { Router, type Request, type Response, type NextFunction } from 'express'
 import { z } from 'zod';
 import { hasPermission, isJudicialOfficerRole, ROLE_DEFINITIONS } from '@rcms/shared';
 import { requireAuth, requirePermission, denyAndAudit } from '../middleware/auth.js';
+import {
+  canRegisterInCourt,
+  canReviewInCourt,
+  canAssignInCourt,
+  canCloseCase,
+  canMutateCase,
+} from '../security/courtScope.js';
 import { getPool } from '../db/postgres.js';
 import { recordAuditEvent } from '../security/audit.js';
 import { dateOnly, getActiveGrantCaseIds, isConfidentialHidden, isPrivilegedForCase, redactCaseIfNeeded } from '../security/guards.js';
@@ -245,6 +252,16 @@ casesRouter.post('/:id/review', requirePermission('cases:update'), async (req: R
     const loaded = await loadVisibleCase(req, res, req.params.id);
     if (!loaded) return;
     const { row } = loaded;
+    if (!canReviewInCourt(req.user!, row)) {
+      await denyAndAudit(req, res, {
+        action: 'CASE_REVIEW_DENIED',
+        entityType: 'case',
+        entityId: String(row.id),
+        reason: 'Registrar review is limited to the court that owns the registration (or the Chief Justice).',
+        details: { caseNumber: row.case_number, actorCourt: req.user!.court_id, caseCourt: row.court_id },
+      });
+      return;
+    }
     if (String(row.status) !== 'registered') {
       res.status(409).json({
         error: 'ALREADY_REVIEWED',
@@ -414,6 +431,16 @@ casesRouter.post('/:id/assign', requirePermission('cases:update'), async (req: R
     const loaded = await loadVisibleCase(req, res, req.params.id);
     if (!loaded) return;
     const { row } = loaded;
+    if (!canAssignInCourt(req.user!, row)) {
+      await denyAndAudit(req, res, {
+        action: 'CASE_ASSIGN_DENIED',
+        entityType: 'case',
+        entityId: String(row.id),
+        reason: 'Judicial assignment is limited to the administrator of the case\'s own court (or the Chief Justice).',
+        details: { caseNumber: row.case_number, actorCourt: req.user!.court_id, caseCourt: row.court_id },
+      });
+      return;
+    }
     if (['registered', 'closed', 'archived'].includes(String(row.status))) {
       res.status(409).json({
         error: 'NOT_ASSIGNABLE',
@@ -554,6 +581,16 @@ casesRouter.post('/:id/closure', requirePermission('cases:close_judicial'), asyn
     const loaded = await loadVisibleCase(req, res, req.params.id);
     if (!loaded) return;
     const { row } = loaded;
+    if (!canCloseCase(req.user!, row)) {
+      await denyAndAudit(req, res, {
+        action: 'CASE_CLOSE_DENIED',
+        entityType: 'case',
+        entityId: String(row.id),
+        reason: 'A judge may only close a case of their own court, or one assigned to them; the Chief Justice may close any case.',
+        details: { caseNumber: row.case_number, actorCourt: req.user!.court_id, caseCourt: row.court_id, assignedJudge: row.assigned_judge_id ?? null },
+      });
+      return;
+    }
     if (['closed', 'archived'].includes(String(row.status))) {
       res.status(409).json({ error: 'ALREADY_CLOSED', message: 'This case is already closed.' });
       return;
@@ -745,6 +782,16 @@ casesRouter.post('/', requirePermission('cases:create'), async (req: Request, re
       res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Cases cannot be registered at the external National Supreme Court in the regional system.' });
       return;
     }
+    if (!canRegisterInCourt(req.user!, String(d.court_id))) {
+      await denyAndAudit(req, res, {
+        action: 'CASE_CREATE_DENIED',
+        entityType: 'case',
+        entityId: null,
+        reason: 'Cases may only be registered at your own court (the Chief Justice may register anywhere in the region).',
+        details: { requestedCourt: d.court_id, actorCourt: req.user!.court_id },
+      });
+      return;
+    }
 
     if (d.assigned_judge_id) {
       const judgeRes = await pool.query('SELECT role, status FROM users WHERE id = $1', [d.assigned_judge_id]);
@@ -766,33 +813,52 @@ casesRouter.post('/', requirePermission('cases:create'), async (req: Request, re
 
     const courtCode = String(courtRes.rows[0].code);
     const year = new Date().getFullYear();
-    const seqRes = await pool.query('SELECT COUNT(*)::int AS c FROM cases WHERE court_id = $1', [d.court_id]);
-    const caseNumber = `RCMS/${courtCode}/${year}/${String(Number(seqRes.rows[0].c) + 1).padStart(4, '0')}`;
 
-    const inserted = await pool.query(
-      `INSERT INTO cases (
-         case_number, title_so, title_en, case_type, court_id, assigned_judge_id, filed_by_id,
-         plaintiff_or_claimant_demo, defendant_or_respondent_demo, confidentiality_level, status,
-         filing_date, summary_so, summary_en, legal_notes, is_demo_data
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,TRUE) RETURNING id`,
-      [
-        caseNumber,
-        d.title_so,
-        d.title_en,
-        d.case_type,
-        d.court_id,
-        d.assigned_judge_id ?? null,
-        req.user!.id,
-        d.plaintiff_or_claimant_demo,
-        d.defendant_or_respondent_demo,
-        d.confidentiality_level,
-        d.status ?? 'registered',
-        d.filing_date,
-        d.summary_so,
-        d.summary_en,
-        d.legal_notes ?? null,
-      ]
-    );
+    // Case numbers are allocated under a per-court advisory lock and derived from the highest
+    // existing suffix, so concurrent registrations can neither collide nor reuse a number.
+    let caseNumber = '';
+    const seqClient = await pool.connect();
+    let inserted;
+    try {
+      await seqClient.query('BEGIN');
+      await seqClient.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`case-seq:${d.court_id}`]);
+      const seqRes = await seqClient.query(
+        `SELECT COALESCE(MAX((regexp_match(case_number, '([0-9]+)$'))[1]::int), 0)::int AS n
+         FROM cases WHERE court_id = $1`,
+        [d.court_id]
+      );
+      caseNumber = `RCMS/${courtCode}/${year}/${String(Number(seqRes.rows[0].n) + 1).padStart(4, '0')}`;
+      inserted = await seqClient.query(
+        `INSERT INTO cases (
+           case_number, title_so, title_en, case_type, court_id, assigned_judge_id, filed_by_id,
+           plaintiff_or_claimant_demo, defendant_or_respondent_demo, confidentiality_level, status,
+           filing_date, summary_so, summary_en, legal_notes, is_demo_data
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,TRUE) RETURNING id`,
+        [
+          caseNumber,
+          d.title_so,
+          d.title_en,
+          d.case_type,
+          d.court_id,
+          d.assigned_judge_id ?? null,
+          req.user!.id,
+          d.plaintiff_or_claimant_demo,
+          d.defendant_or_respondent_demo,
+          d.confidentiality_level,
+          d.status ?? 'registered',
+          d.filing_date,
+          d.summary_so,
+          d.summary_en,
+          d.legal_notes ?? null,
+        ]
+      );
+      await seqClient.query('COMMIT');
+    } catch (seqErr) {
+      await seqClient.query('ROLLBACK').catch(() => undefined);
+      throw seqErr;
+    } finally {
+      seqClient.release();
+    }
     const fetched = await pool.query(`${CASE_SELECT} WHERE cs.id = $1`, [inserted.rows[0].id]);
     const kase = mapCase(fetched.rows[0]);
     await recordAuditEvent({
@@ -817,6 +883,16 @@ casesRouter.patch('/:id', requirePermission('cases:update'), async (req: Request
     const loaded = await loadVisibleCase(req, res, req.params.id);
     if (!loaded) return;
     const { row } = loaded;
+    if (!canMutateCase(req.user!, row)) {
+      await denyAndAudit(req, res, {
+        action: 'CASE_UPDATE_DENIED',
+        entityType: 'case',
+        entityId: String(row.id),
+        reason: 'Case editing is limited to the court that owns the case, its assigned judge, or the Chief Justice.',
+        details: { caseNumber: row.case_number, actorCourt: req.user!.court_id, caseCourt: row.court_id },
+      });
+      return;
+    }
     const body = req.body ?? {};
 
     // Closed/archived cases are immutable for non-judicial staff. Only holders of the

@@ -1,12 +1,26 @@
 import { Router, type Request, type Response, type NextFunction } from 'express';
 import { z } from 'zod';
 import { requireAuth, requirePermission, denyAndAudit } from '../middleware/auth.js';
+import { canMutateCase, canRegisterInCourt } from '../security/courtScope.js';
 import { getPool } from '../db/postgres.js';
 import { recordAuditEvent } from '../security/audit.js';
 import { archiveLevelToConfidentiality, fetchCaseAccessContext, getActiveGrantCaseIds, isPrivilegedForArchive, isPrivilegedForCase } from '../security/guards.js';
 import { mapDocument } from './documents.js';
 
 export const archivesRouter = Router();
+
+/**
+ * Allocate the next archive code for a year under an advisory lock, derived from the highest
+ * existing suffix so concurrent registrations cannot collide or reuse a number.
+ */
+async function allocateArchiveCode(db: { query: (t: string, v?: unknown[]) => Promise<{ rows: any[] }> }, year: number): Promise<string> {
+  const seq = await db.query(
+    `SELECT COALESCE(MAX((regexp_match(archive_code, '([0-9]+)$'))[1]::int), 0)::int AS n
+     FROM digital_archives WHERE archive_year = $1`,
+    [year]
+  );
+  return `ARC-SOOL-${year}-${String(Number(seq.rows[0].n) + 1).padStart(3, '0')}`;
+}
 archivesRouter.use(requireAuth);
 
 const ARCHIVE_SELECT = `
@@ -179,6 +193,26 @@ archivesRouter.post('/', requirePermission('archives:create'), async (req: Reque
       res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Court does not exist.' });
       return;
     }
+    const regionWideArchiveRole = req.user!.role === 'records_officer' || req.user!.role === 'chief_justice';
+    if (!regionWideArchiveRole && !canRegisterInCourt(req.user!, String(d.court_id))) {
+      await denyAndAudit(req, res, {
+        action: 'ARCHIVE_CREATE_DENIED',
+        entityType: 'digital_archive',
+        entityId: null,
+        reason: 'Archive volumes may only be opened for your own court (records officers and the Chief Justice work region-wide).',
+        details: { actorCourt: req.user!.court_id, requestedCourt: d.court_id },
+      });
+      return;
+    }
+    if (d.confidentiality_level === 'confidential_archive' && !regionWideArchiveRole) {
+      await denyAndAudit(req, res, {
+        action: 'ARCHIVE_CREATE_DENIED',
+        entityType: 'digital_archive',
+        entityId: null,
+        reason: 'Confidential archive volumes may only be opened by the Chief Justice or the records officer.',
+      });
+      return;
+    }
     if (d.original_case_id) {
       const caseRes = await pool.query('SELECT id FROM cases WHERE id = $1', [d.original_case_id]);
       if (caseRes.rows.length === 0) {
@@ -186,10 +220,14 @@ archivesRouter.post('/', requirePermission('archives:create'), async (req: Reque
         return;
       }
     }
-    const seqRes = await pool.query('SELECT COUNT(*)::int AS c FROM digital_archives WHERE archive_year = $1', [d.archive_year]);
-    const archiveCode = `ARC-SOOL-${d.archive_year}-${String(Number(seqRes.rows[0].c) + 1).padStart(3, '0')}`;
-
-    const inserted = await pool.query(
+    let archiveCode = '';
+    const codeClient = await pool.connect();
+    let inserted;
+    try {
+      await codeClient.query('BEGIN');
+      await codeClient.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`archive-seq:${d.archive_year}`]);
+      archiveCode = await allocateArchiveCode(codeClient, d.archive_year);
+      inserted = await codeClient.query(
       `INSERT INTO digital_archives (
          archive_code, original_case_id, original_case_number, court_id, district, archive_year,
          volume_box_ref, shelf_location, title_so, title_en, confidentiality_level, retention_period,
@@ -214,7 +252,14 @@ archivesRouter.post('/', requirePermission('archives:create'), async (req: Reque
         d.notes_so,
         d.notes_en,
       ]
-    );
+      );
+      await codeClient.query('COMMIT');
+    } catch (codeErr) {
+      await codeClient.query('ROLLBACK').catch(() => undefined);
+      throw codeErr;
+    } finally {
+      codeClient.release();
+    }
     const fetched = await pool.query(`${ARCHIVE_SELECT} WHERE a.id = $1`, [inserted.rows[0].id]);
     const archive = mapArchive(fetched.rows[0], true);
     await recordAuditEvent({
@@ -279,11 +324,25 @@ archivesRouter.post('/transfer', requirePermission('archives:create'), async (re
     const district = courtRes.rows[0]?.district ?? 'Sool';
     const docHashRes = await pool.query('SELECT sha256_hash FROM case_documents WHERE case_id = $1 ORDER BY created_at DESC LIMIT 1', [kase.id]);
     const integrity = docHashRes.rows[0]?.sha256_hash ?? null;
+    if (!(req.user!.role === 'records_officer' || req.user!.role === 'chief_justice' || canMutateCase(req.user!, { court_id: String(kase.court_id), assigned_judge_id: kase.assigned_judge_id ?? null }))) {
+      await denyAndAudit(req, res, {
+        action: 'ARCHIVE_TRANSFER_DENIED',
+        entityType: 'case',
+        entityId: String(kase.id),
+        reason: 'Only the records officer, the owning court, the assigned judge or the Chief Justice may transfer this case to the archive.',
+        details: { actorCourt: req.user!.court_id, caseCourt: kase.court_id },
+      });
+      return;
+    }
     const archiveYear = new Date().getFullYear();
-    const seqRes = await pool.query('SELECT COUNT(*)::int AS c FROM digital_archives WHERE archive_year = $1', [archiveYear]);
-    const archiveCode = `ARC-SOOL-${archiveYear}-${String(Number(seqRes.rows[0].c) + 1).padStart(3, '0')}`;
-
-    const inserted = await pool.query(
+    let archiveCode = '';
+    const codeClient = await pool.connect();
+    let inserted;
+    try {
+      await codeClient.query('BEGIN');
+      await codeClient.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`archive-seq:${archiveYear}`]);
+      archiveCode = await allocateArchiveCode(codeClient, archiveYear);
+      inserted = await codeClient.query(
       `INSERT INTO digital_archives (
          archive_code, original_case_id, original_case_number, court_id, district, archive_year,
          volume_box_ref, shelf_location, title_so, title_en, confidentiality_level, retention_period,
@@ -307,7 +366,14 @@ archivesRouter.post('/transfer', requirePermission('archives:create'), async (re
         d.notes_so ?? 'Kiis loo wareejiyay kaydka dijitaalka (DEMO).',
         d.notes_en ?? 'Case transferred to the digital archive registry (DEMO).',
       ]
-    );
+      );
+      await codeClient.query('COMMIT');
+    } catch (codeErr) {
+      await codeClient.query('ROLLBACK').catch(() => undefined);
+      throw codeErr;
+    } finally {
+      codeClient.release();
+    }
     await pool.query(`UPDATE cases SET status = 'archived', updated_at = NOW() WHERE id = $1`, [kase.id]);
     // Link existing case documents to the new archive volume for single-file archive retrieval.
     await pool.query('UPDATE case_documents SET archive_id = $1 WHERE case_id = $2 AND archive_id IS NULL', [inserted.rows[0].id, kase.id]);

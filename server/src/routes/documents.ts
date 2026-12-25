@@ -4,7 +4,15 @@ import multer from 'multer';
 import { requireAuth, requirePermission, denyAndAudit } from '../middleware/auth.js';
 import { getPool } from '../db/postgres.js';
 import { recordAuditEvent } from '../security/audit.js';
-import { storeSecureBuffer, validateUploadFile, getSecureDocumentPath, verifyStoredDocumentHash } from '../storage/documents.js';
+import {
+  storeSecureBuffer,
+  validateUploadFile,
+  validateUploadContent,
+  sanitizeDownloadFilename,
+  getSecureDocumentPath,
+  verifyStoredDocumentHash,
+} from '../storage/documents.js';
+import { canMutateCase } from '../security/courtScope.js';
 import { fetchCaseAccessContext, getActiveGrantCaseIds, isPrivilegedForCase, archiveLevelToConfidentiality, isoDate } from '../security/guards.js';
 import { config } from '../config.js';
 
@@ -110,6 +118,25 @@ documentsRouter.post('/', requirePermission('documents:upload'), upload.single('
       res.status(400).json({ error: 'UPLOAD_REJECTED', message: valid.reason });
       return;
     }
+    const contentValid = validateUploadContent(file.originalname, file.buffer);
+    if (!contentValid.valid) {
+      await recordAuditEvent({
+        actorId: req.user!.id,
+        actorUsername: req.user!.username,
+        actorRole: req.user!.role,
+        action: 'DOCUMENT_UPLOAD_REJECTED',
+        entityType: 'case_document',
+        entityId: null,
+        outcome: 'DENIED',
+        details: { filename: file.originalname.slice(0, 200), mimeType: file.mimetype, size: file.size, reason: contentValid.reason },
+        req,
+      }).catch(() => undefined);
+      res.status(400).json({
+        error: 'UPLOAD_REJECTED',
+        message: contentValid.reason ?? 'Uploaded content does not match the declared file type.',
+      });
+      return;
+    }
 
     const caseId = typeof req.body?.case_id === 'string' && req.body.case_id ? req.body.case_id : null;
     const archiveId = typeof req.body?.archive_id === 'string' && req.body.archive_id ? req.body.archive_id : null;
@@ -124,6 +151,16 @@ documentsRouter.post('/', requirePermission('documents:upload'), upload.single('
       const ctx = await fetchCaseAccessContext(caseId);
       if (!ctx) {
         res.status(404).json({ error: 'NOT_FOUND', message: 'Case not found.' });
+        return;
+      }
+      if (!canMutateCase(req.user!, ctx)) {
+        await denyAndAudit(req, res, {
+          action: 'DOCUMENT_UPLOAD_DENIED',
+          entityType: 'case',
+          entityId: caseId,
+          reason: 'You may only file documents into cases of your own court or cases assigned to you.',
+          details: { actorCourt: req.user!.court_id, caseCourt: ctx.court_id },
+        });
         return;
       }
       confidentiality = ctx.confidentiality_level;
@@ -245,7 +282,11 @@ documentsRouter.get('/:id/download', requirePermission('documents:download'), as
       details: { filename: doc.original_filename, caseId: doc.case_id ?? null, archiveId: doc.archive_id ?? null },
       req,
     });
-    res.setHeader('Content-Disposition', `attachment; filename="${String(doc.original_filename).replace(/"/g, '')}"`);
+    const safeFilename = sanitizeDownloadFilename(String(doc.original_filename));
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="${safeFilename.replace(/[^\x20-\x7e]/g, '_')}"; filename*=UTF-8''${encodeURIComponent(safeFilename)}`
+    );
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'no-store');
     fs.createReadStream(fullPath).pipe(res);

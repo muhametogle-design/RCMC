@@ -1,5 +1,6 @@
 import { getPool } from './postgres.js';
 import { runWorkflowMigrations } from './migrate-workflow.js';
+import { runSecurityMigrations } from './migrate-security.js';
 
 export async function runMigrations(): Promise<void> {
   const pool = getPool();
@@ -288,4 +289,7 @@ export async function runMigrations(): Promise<void> {
   // 002 — additive workflow modules (registrar review, assignment, closure, appeals
   // transfer, judgment revisions, timeline). Existing tables and data are untouched.
   await runWorkflowMigrations();
+
+  // 003 — additive security hardening (append-only audit log, scheduler index).
+  await runSecurityMigrations();
 }

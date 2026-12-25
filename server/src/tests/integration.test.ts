@@ -8,6 +8,7 @@ import { initDatabase, closeDatabase } from '../db/postgres.js';
 import { runMigrations } from '../db/migrate.js';
 import { seedDemoDataIfEmpty, DEMO_PASSWORD } from '../db/seed.js';
 import { createApp } from '../app.js';
+import { getPool } from '../db/postgres.js';
 
 const results: Array<{ name: string; pass: boolean; detail?: string }> = [];
 function check(name: string, pass: boolean, detail?: string) {
@@ -136,7 +137,14 @@ async function main() {
     // 6. System admin cannot record judgments (judicial exclusivity) — RBAC 403
     const admin = makeClient(base);
     await admin.login('admin.demo');
-    const anyCaseId = allCases.find((c: any) => c.confidentiality_level === 'public_record')?.id;
+    const judgeCourtId = judgeMe.body?.user?.court_id;
+    const anyCaseId =
+      allCases.find(
+        (c: any) =>
+          c.confidentiality_level === 'public_record' &&
+          c.court_id === judgeCourtId &&
+          !['closed', 'archived'].includes(c.status)
+      )?.id ?? allCases.find((c: any) => c.confidentiality_level === 'public_record' && c.court_id === judgeCourtId)?.id;
     const adminJudgment = await admin.req('POST', '/api/v1/judgments', {
       case_id: anyCaseId,
       judgment_type: 'final_judgment',
@@ -254,11 +262,19 @@ async function main() {
       check('Clerk cannot initiate Supreme Court referrals (403)', clerkReferral.status === 403, `got ${clerkReferral.status}`);
     }
 
-    // 11. Document upload + integrity + download (public case, clerk)
-    if (anyCaseId) {
+    // 11. Document upload + integrity + download (public case in the clerk's own court)
+    const clerkMeProfile = await clerk.req('GET', '/api/v1/auth/me');
+    const clerkCourtId = clerkMeProfile.body?.user?.court_id;
+    const clerkCaseId =
+      allCases.find(
+        (c: any) => c.confidentiality_level === 'public_record' && c.court_id === clerkCourtId && !['closed', 'archived'].includes(c.status)
+      )?.id ??
+      allCases.find((c: any) => c.confidentiality_level === 'public_record' && c.court_id === clerkCourtId)?.id ??
+      anyCaseId;
+    if (clerkCaseId) {
       const fd = new FormData();
       fd.append('file', new Blob(['RCMS integration test document (DEMO DATA)\n'], { type: 'text/plain' }), 'integration-test.txt');
-      fd.append('case_id', anyCaseId);
+      fd.append('case_id', clerkCaseId);
       fd.append('title_so', 'Dukumenti Tijaabo (DEMO)');
       fd.append('title_en', 'Integration Test Document (DEMO)');
       fd.append('document_type', 'case_filing');
@@ -328,8 +344,8 @@ async function main() {
     await appealJudgeLogin;
     const appealJudgeId = appealJudgeLogin.body?.user?.id;
 
-    // 17a. Registrar review of a newly submitted registration
-    const wfCaseRes = await clerk.req('POST', '/api/v1/cases', {
+    // 17a. Registrar review of a newly submitted registration (court-owned workflow)
+    const wfCaseRes = await courtAdmin.req('POST', '/api/v1/cases', {
       title_so: 'Kiis Tijaabo Hawl-ku-socodka (DEMO)',
       title_en: 'Workflow Test Case (DEMO)',
       case_type: 'civil',
@@ -343,23 +359,23 @@ async function main() {
     });
     const wfCaseId: string | undefined = wfCaseRes.body?.case?.id;
     check(
-      'Clerk registers a submitted case awaiting review',
+      'Court Administrator registers a submitted case awaiting review',
       wfCaseRes.status === 201 && wfCaseRes.body?.case?.status === 'registered',
       `got ${wfCaseRes.status} status=${wfCaseRes.body?.case?.status}`
     );
 
-    const reviewQueue = await clerk.req('GET', '/api/v1/cases/review-queue');
+    const reviewQueue = await courtAdmin.req('GET', '/api/v1/cases/review-queue');
     const queued = (reviewQueue.body?.items ?? []).some((i: any) => i.case?.id === wfCaseId);
     check('Registrar review queue lists the submitted case', reviewQueue.status === 200 && queued, `items=${reviewQueue.body?.items?.length ?? 0}`);
     const recordsReviewQueue = await records.req('GET', '/api/v1/cases/review-queue');
     check('Records officer is DENIED the registrar review queue (403)', recordsReviewQueue.status === 403, `got ${recordsReviewQueue.status}`);
 
-    const shortReturn = await clerk.req('POST', `/api/v1/cases/${wfCaseId}/review`, {
+    const shortReturn = await courtAdmin.req('POST', `/api/v1/cases/${wfCaseId}/review`, {
       decision: 'returned_for_correction',
       reason: 'too short',
     });
     check('Return-for-correction with a short reason is rejected (400)', shortReturn.status === 400, `got ${shortReturn.status}`);
-    const properReturn = await clerk.req('POST', `/api/v1/cases/${wfCaseId}/review`, {
+    const properReturn = await courtAdmin.req('POST', `/api/v1/cases/${wfCaseId}/review`, {
       decision: 'returned_for_correction',
       reason: 'The filing fee receipt is missing from the submitted documents (DEMO).',
     });
@@ -368,13 +384,13 @@ async function main() {
       properReturn.status === 201 && properReturn.body?.review?.decision === 'returned_for_correction' && properReturn.body?.case?.status === 'registered',
       `got ${properReturn.status}`
     );
-    const acceptRes = await clerk.req('POST', `/api/v1/cases/${wfCaseId}/review`, { decision: 'accepted', reason: 'Registration verified (DEMO).' });
+    const acceptRes = await courtAdmin.req('POST', `/api/v1/cases/${wfCaseId}/review`, { decision: 'accepted', reason: 'Registration verified (DEMO).' });
     check(
       'Clerk accepts the case and it becomes active',
       acceptRes.status === 201 && acceptRes.body?.case?.status === 'active',
       `got ${acceptRes.status} status=${acceptRes.body?.case?.status}`
     );
-    const reAccept = await clerk.req('POST', `/api/v1/cases/${wfCaseId}/review`, { decision: 'accepted' });
+    const reAccept = await courtAdmin.req('POST', `/api/v1/cases/${wfCaseId}/review`, { decision: 'accepted' });
     check('A reviewed case cannot be accepted twice (409)', reAccept.status === 409, `got ${reAccept.status}`);
     const reviewHistory = await clerk.req('GET', `/api/v1/cases/${wfCaseId}/reviews`);
     check('Review history records both decisions', reviewHistory.status === 200 && (reviewHistory.body?.reviews ?? []).length === 2, `rows=${reviewHistory.body?.reviews?.length}`);
@@ -417,7 +433,7 @@ async function main() {
       reason_en: 'Second closure attempt that must be rejected (DEMO).',
     });
     check('An already closed case cannot be closed again (409)', doubleClosure.status === 409, `got ${doubleClosure.status}`);
-    const clerkPatchClosed = await clerk.req('PATCH', `/api/v1/cases/${wfCaseId}`, { title_en: 'Edited closed case (DEMO)' });
+    const clerkPatchClosed = await courtAdmin.req('PATCH', `/api/v1/cases/${wfCaseId}`, { title_en: 'Edited closed case (DEMO)' });
     check('Closed case is immutable for clerical staff (409)', clerkPatchClosed.status === 409, `got ${clerkPatchClosed.status}`);
     const closureHistory = await clerk.req('GET', `/api/v1/cases/${wfCaseId}/closure`);
     check('Closure history returns the judicial closure record', closureHistory.status === 200 && (closureHistory.body?.closures ?? []).length === 1, `rows=${closureHistory.body?.closures?.length}`);
@@ -555,7 +571,7 @@ async function main() {
     );
     let wfAppealId: string | undefined;
     if (districtJudgment) {
-      const filed = await clerk.req('POST', '/api/v1/appeals', {
+      const filed = await chief.req('POST', '/api/v1/appeals', {
         original_case_id: districtJudgment.case_id,
         appealed_judgment_id: districtJudgment.id,
         appellate_court_id: wfRegionalCourt.id,
@@ -567,7 +583,7 @@ async function main() {
       });
       wfAppealId = filed.body?.appeal?.id;
       check(
-        'Clerk files an appeal to a higher regional court',
+        'Chief Justice files an appeal to a higher regional court',
         filed.status === 201 && filed.body?.appeal?.appellate_court_id === wfRegionalCourt.id,
         `got ${filed.status} ${filed.body?.message ?? ''}`
       );
@@ -653,6 +669,379 @@ async function main() {
       clerkTasks.every((task) => ['/review', '/assignments', '/hearings', '/judgments', '/appeals', '/archives', '/cases'].some((p) => String(task.link).startsWith(p))),
       clerkTasks.map((task) => task.link).join(',')
     );
+
+
+    // 18. Production-readiness security audit regressions
+    const regionalCourtRow = courts.find((c: any) => c.court_level === 'regional_court');
+    const districtCourtRow = courts.find((c: any) => c.court_level === 'district_court');
+    const regionalPublicCase = allCases.find(
+      (c: any) => c.confidentiality_level === 'public_record' && c.court_id === regionalCourtRow.id
+    );
+    const foreignPublicCase = allCases.find(
+      (c: any) =>
+        c.confidentiality_level === 'public_record' &&
+        c.court_id !== judgeCourtId &&
+        c.assigned_judge_id !== judgeMe.body?.user?.id &&
+        !['closed', 'archived'].includes(c.status)
+    );
+
+    // 18a. Cross-court mutation isolation
+    const clerkCrossPatch = await clerk.req('PATCH', `/api/v1/cases/${regionalPublicCase?.id}`, {
+      title_en: 'Cross-court edit attempt (DEMO)',
+    });
+    check('Clerk cannot edit a case owned by another court (403)', clerkCrossPatch.status === 403, `got ${clerkCrossPatch.status}`);
+
+    const judgeCrossClose = await judge.req('POST', `/api/v1/cases/${foreignPublicCase?.id}/closure`, {
+      closure_type: 'other',
+      reason_so: 'Garsoore aan kiiska la xiriirin ayaa xidhaya (DEMO).',
+      reason_en: 'Judge with no authority over this case attempts closure (DEMO).',
+    });
+    check('Judge cannot close another court\'s unassigned case (403)', judgeCrossClose.status === 403, `got ${judgeCrossClose.status}`);
+
+    const clerkOwnCase = await clerk.req('POST', '/api/v1/cases', {
+      title_so: 'Kiis Diiwaangelin Maxkamad (DEMO)',
+      title_en: 'Court-scoped Registration Case (DEMO)',
+      case_type: 'civil',
+      court_id: clerkCourtId,
+      plaintiff_or_claimant_demo: 'Dacweeye Diiwaan (DEMO)',
+      defendant_or_respondent_demo: 'Jawaabe Diiwaan (DEMO)',
+      confidentiality_level: 'public_record',
+      filing_date: '2026-12-23',
+      summary_so: 'Kiis lagu tijaabinayo xaddidaadda maxkamadda (DEMO).',
+      summary_en: 'Case used to verify court scoping (DEMO).',
+    });
+    const clerkOwnCaseId = clerkOwnCase.body?.case?.id;
+    check('Clerk registers a case in their own court', clerkOwnCase.status === 201, `got ${clerkOwnCase.status} ${clerkOwnCase.body?.message ?? ''}`);
+    if (clerkOwnCaseId) {
+      const adminCrossReview = await courtAdmin.req('POST', `/api/v1/cases/${clerkOwnCaseId}/review`, { decision: 'accepted' });
+      check('Court administrator cannot review another court\'s registration (403)', adminCrossReview.status === 403, `got ${adminCrossReview.status}`);
+      const adminCrossAssign = await courtAdmin.req('POST', `/api/v1/cases/${clerkOwnCaseId}/assign`, {
+        judge_id: judgeMe.body?.user?.id,
+      });
+      check('Court administrator cannot assign judges outside their court (403)', adminCrossAssign.status === 403, `got ${adminCrossAssign.status}`);
+      const chiefCrossReview = await chief.req('POST', `/api/v1/cases/${clerkOwnCaseId}/review`, { decision: 'accepted', reason: 'Chief Justice oversight (DEMO).' });
+      check('Chief Justice retains region-wide review authority', chiefCrossReview.status === 201 && chiefCrossReview.body?.case?.status === 'active', `got ${chiefCrossReview.status}`);
+      const clerkForeignCreate = await clerk.req('POST', '/api/v1/cases', {
+        title_so: 'Kiis Maxkamad Kale (DEMO)',
+        title_en: 'Case in another court (DEMO)',
+        case_type: 'civil',
+        court_id: regionalCourtRow.id,
+        plaintiff_or_claimant_demo: 'Dacweeye Kale (DEMO)',
+        defendant_or_respondent_demo: 'Jawaabe Kale (DEMO)',
+        confidentiality_level: 'public_record',
+        filing_date: '2026-12-23',
+        summary_so: 'Diiwaangelin maxkamad kale (DEMO).',
+        summary_en: 'Registration at a foreign court (DEMO).',
+      });
+      check('Clerk cannot register a case at another court (403)', clerkForeignCreate.status === 403, `got ${clerkForeignCreate.status}`);
+    }
+
+    // 18b. Privilege escalation through user administration
+    const escalate = await courtAdmin.req('POST', '/api/v1/users', {
+      username: 'audit.chief.mint',
+      email: 'audit.chief.mint@rcms.demo',
+      full_name_so: 'Guddoomiye La Abuuray (DEMO)',
+      full_name_en: 'Minted Chief Justice (DEMO)',
+      role: 'chief_justice',
+      court_id: clerkCourtId,
+      password: 'AuditTemp@2026x',
+    });
+    check('Court administrator cannot mint a Chief Justice (403)', escalate.status === 403, `got ${escalate.status}`);
+    const mintJudge = await courtAdmin.req('POST', '/api/v1/users', {
+      username: 'audit.judge.mint',
+      email: 'audit.judge.mint@rcms.demo',
+      full_name_so: 'Garsoore La Abuuray (DEMO)',
+      full_name_en: 'Minted Judge (DEMO)',
+      role: 'judge',
+      court_id: clerkCourtId,
+      password: 'AuditTemp@2026x',
+    });
+    check('Court administrator cannot mint a Judge account (403)', mintJudge.status === 403, `got ${mintJudge.status}`);
+    const foreignClerk = await courtAdmin.req('POST', '/api/v1/users', {
+      username: 'audit.clerk.foreign',
+      email: 'audit.clerk.foreign@rcms.demo',
+      full_name_so: 'Karraani Maxkamad Kale (DEMO)',
+      full_name_en: 'Foreign Court Clerk (DEMO)',
+      role: 'court_clerk',
+      court_id: districtCourtRow.id,
+      password: 'AuditTemp@2026x',
+    });
+    check('Court administrator cannot create accounts in another court (403)', foreignClerk.status === 403, `got ${foreignClerk.status}`);
+
+    const tempUser = await admin.req('POST', '/api/v1/users', {
+      username: 'audit.temp.clerk',
+      email: 'audit.temp.clerk@rcms.demo',
+      full_name_so: 'Karraani Tijaabo (DEMO)',
+      full_name_en: 'Audit Temporary Clerk (DEMO)',
+      role: 'court_clerk',
+      court_id: clerkCourtId,
+      password: 'AuditTemp@2026x',
+    });
+    check('System Administrator can create a court clerk for the lockout/suspension checks', tempUser.status === 201, `got ${tempUser.status}`);
+    const tempUserId = tempUser.body?.user?.id;
+    const tempClient = makeClient(base);
+    if (tempUserId) {
+      const tempLogin = await tempClient.login('audit.temp.clerk', 'AuditTemp@2026x');
+      check('Newly created account can sign in', tempLogin.status === 200, `got ${tempLogin.status}`);
+      for (let i = 0; i < 5; i += 1) await makeClient(base).login('audit.temp.clerk', 'WrongPassword123!');
+      const lockedLogin = await makeClient(base).login('audit.temp.clerk', 'AuditTemp@2026x');
+      check('Account locks after repeated failed sign-ins (423)', lockedLogin.status === 423, `got ${lockedLogin.status}`);
+      const suspend = await admin.req('PATCH', `/api/v1/users/${tempUserId}`, { status: 'suspended' });
+      check('Administrator can suspend an account', suspend.status === 200, `got ${suspend.status}`);
+      const afterSuspend = await tempClient.req('GET', '/api/v1/auth/me');
+      check('Suspension invalidates the existing session (401/403)', [401, 403].includes(afterSuspend.status), `got ${afterSuspend.status}`);
+    }
+
+    const adminUsers = await admin.req('GET', '/api/v1/users');
+    const courtAdminUsers = await courtAdmin.req('GET', '/api/v1/users');
+    check(
+      'Court administrator only enumerates accounts of their own court',
+      courtAdminUsers.status === 200 &&
+        (courtAdminUsers.body?.users ?? []).length > 0 &&
+        (courtAdminUsers.body?.users ?? []).every((u: any) => u.court_id === regionalCourtRow.id) &&
+        (adminUsers.body?.users ?? []).length > (courtAdminUsers.body?.users ?? []).length,
+      `scoped=${courtAdminUsers.body?.users?.length} all=${adminUsers.body?.users?.length}`
+    );
+
+    // 18c. Audit log immutability at the database layer
+    const auditPool = getPool();
+    let auditUpdateBlocked = false;
+    try {
+      await auditPool.query("UPDATE audit_logs SET outcome = 'DENIED' WHERE id = (SELECT MIN(id) FROM audit_logs)");
+    } catch (err) {
+      auditUpdateBlocked = /append-only/i.test(String((err as Error).message));
+    }
+    check('audit_logs UPDATE is blocked by the database (append-only trigger)', auditUpdateBlocked);
+
+    let auditDeleteBlocked = false;
+    try {
+      await auditPool.query('DELETE FROM audit_logs WHERE id = (SELECT MIN(id) FROM audit_logs)');
+    } catch (err) {
+      auditDeleteBlocked = /append-only/i.test(String((err as Error).message));
+    }
+    check('audit_logs DELETE is blocked by the database (append-only trigger)', auditDeleteBlocked);
+    const chainAfter = await admin.req('POST', '/api/v1/audit-logs/verify-chain');
+    check('Audit hash chain still verifies after blocked tampering', chainAfter.status === 200 && chainAfter.body?.verification?.valid === true);
+
+    // 18d. Case numbering under concurrent registration
+    const concurrentCreates = await Promise.all(
+      Array.from({ length: 6 }).map((_, i) =>
+        chief.req('POST', '/api/v1/cases', {
+          title_so: `Kiis Isku Mar Ah ${i} (DEMO)`,
+          title_en: `Concurrent Registration ${i} (DEMO)`,
+          case_type: 'civil',
+          court_id: districtCourtRow.id,
+          plaintiff_or_claimant_demo: `Dacweeye ${i} (DEMO)`,
+          defendant_or_respondent_demo: `Jawaabe ${i} (DEMO)`,
+          confidentiality_level: 'public_record',
+          filing_date: '2026-12-23',
+          summary_so: `Diiwaangelin isku mar ah ${i} (DEMO).`,
+          summary_en: `Concurrent registration ${i} (DEMO).`,
+        })
+      )
+    );
+    const createdNumbers = concurrentCreates.map((r) => r.body?.case?.case_number).filter(Boolean);
+    check(
+      'Concurrent case registrations all succeed with unique case numbers',
+      concurrentCreates.every((r) => r.status === 201) && new Set(createdNumbers).size === concurrentCreates.length,
+      `statuses=${concurrentCreates.map((r) => r.status).join(',')} unique=${new Set(createdNumbers).size}`
+    );
+
+    // 18e. Concurrent double-booking of one courtroom slot
+    const raceSlot = {
+      case_id: anyCaseId,
+      courtroom: 'Qolka RACE-AUDIT',
+      presiding_judge_id: judgeMe.body?.user?.id,
+      scheduled_date: '2027-03-15',
+      scheduled_time: '10:00',
+      duration_minutes: 60,
+      hearing_type: 'evidence_session',
+    };
+    const raceResults = await Promise.all([judge.req('POST', '/api/v1/hearings', raceSlot), judge.req('POST', '/api/v1/hearings', raceSlot)]);
+    const raceStatuses = raceResults.map((r) => r.status).sort();
+    check(
+      'Concurrent double-booking is rejected (exactly one 201, one 409)',
+      raceStatuses[0] === 201 && raceStatuses[1] === 409,
+      `statuses=${raceStatuses.join(',')}`
+    );
+
+    // 18f. Transport hardening
+    const malformed = await fetch(`${base}/api/v1/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{"username": "clerk.demo", ',
+    });
+    check('Malformed JSON body returns 400 (not 500)', malformed.status === 400, `got ${malformed.status}`);
+
+    const crossSite = await fetch(`${base}/api/v1/cases`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'cross-site', Cookie: chief.cookie },
+      body: JSON.stringify({ title_so: 'CSRF', title_en: 'CSRF', case_type: 'civil' }),
+    });
+    check('Cross-site state-changing request is rejected (403)', crossSite.status === 403, `got ${crossSite.status}`);
+
+    const preflight = await fetch(`${base}/api/v1/auth/login`, {
+      method: 'OPTIONS',
+      headers: {
+        Origin: 'https://evil.example',
+        'Access-Control-Request-Method': 'POST',
+        'Access-Control-Request-Headers': 'content-type',
+      },
+    });
+    check(
+      'CORS does not reflect untrusted origins',
+      preflight.headers.get('access-control-allow-origin') === null,
+      `acao=${preflight.headers.get('access-control-allow-origin')}`
+    );
+
+    // 18g. Upload content sniffing (script renamed to .pdf)
+    if (clerkCaseId) {
+      const spoof = new FormData();
+      spoof.append('file', new Blob(['<?php system($_GET["c"]); ?>'], { type: 'application/pdf' }), 'evidence.pdf');
+      spoof.append('case_id', clerkCaseId);
+      spoof.append('title_so', 'Fayl Sir ah (DEMO)');
+      spoof.append('title_en', 'Spoofed file (DEMO)');
+      spoof.append('document_type', 'case_filing');
+      const spoofRes = await clerk.req('POST', '/api/v1/documents', spoof);
+      check('Script content spoofed as PDF is rejected (400)', spoofRes.status === 400, `got ${spoofRes.status}`);
+    }
+
+    // 18h. Migration idempotency (safe re-run)
+    let migrationsReRan = false;
+    try {
+      await runMigrations();
+      migrationsReRan = true;
+    } catch {
+      migrationsReRan = false;
+    }
+    check('Migrations are idempotent and can be re-run safely', migrationsReRan);
+
+
+    // 18i. Additional isolation and input-hardening checks
+    const clerkRegionalUpload = new FormData();
+    clerkRegionalUpload.append('file', new Blob(['Cross-court upload (DEMO)\n'], { type: 'text/plain' }), 'cross-court.txt');
+    clerkRegionalUpload.append('case_id', regionalPublicCase?.id);
+    clerkRegionalUpload.append('title_so', 'Fayl Maxkamad Kale (DEMO)');
+    clerkRegionalUpload.append('title_en', 'Cross-court document (DEMO)');
+    clerkRegionalUpload.append('document_type', 'case_filing');
+    const crossUpload = await clerk.req('POST', '/api/v1/documents', clerkRegionalUpload);
+    check('Clerk cannot file documents into another court\'s case (403)', crossUpload.status === 403, `got ${crossUpload.status}`);
+
+    const crossJudgment = await judge.req('POST', '/api/v1/judgments', {
+      case_id: foreignPublicCase?.id,
+      judgment_type: 'final_judgment',
+      title_so: 'Go\'aan Maxkamad Kale (DEMO)',
+      title_en: 'Foreign court judgment attempt (DEMO)',
+      legal_basis_so: 'Tijaabo (DEMO)',
+      legal_basis_en: 'Test (DEMO)',
+      operative_text_so: 'Tijaabo (DEMO)',
+      operative_text_en: 'Test (DEMO)',
+      judicial_declaration: true,
+    });
+    check('Judge cannot record a judgment for another court\'s case (403)', crossJudgment.status === 403, `got ${crossJudgment.status}`);
+
+    const crossGrant = await appealJudge.req('POST', `/api/v1/cases/${regionalPublicCase?.id}/confidential-access`, {
+      user_id: judgeMe.body?.user?.id,
+      reason: 'Unauthorized grant attempt (DEMO).',
+    });
+    check('Judge without case authority cannot grant confidential access (403)', crossGrant.status === 403, `got ${crossGrant.status}`);
+
+    const exeUpload = new FormData();
+    exeUpload.append('file', new Blob(['MZ fake binary'], { type: 'application/octet-stream' }), 'malware.exe');
+    exeUpload.append('case_id', clerkCaseId);
+    exeUpload.append('title_so', 'Fayl Xun (DEMO)');
+    exeUpload.append('title_en', 'Executable upload (DEMO)');
+    exeUpload.append('document_type', 'other');
+    const exeRes = await clerk.req('POST', '/api/v1/documents', exeUpload);
+    check('Executable uploads are rejected (400)', exeRes.status === 400, `got ${exeRes.status}`);
+
+    const foreignArchive = await courtAdmin.req('POST', '/api/v1/archives', {
+      original_case_number: 'RCMS/DC-XD/2026/0104',
+      court_id: districtCourtRow.id,
+      district: 'Xudun',
+      archive_year: 2026,
+      volume_box_ref: 'BOX-AUDIT-1',
+      shelf_location: 'Shelf Audit',
+      title_so: 'Kayd Maxkamad Kale (DEMO)',
+      title_en: 'Foreign court archive (DEMO)',
+      confidentiality_level: 'public_archive',
+      retention_period: '10_years',
+      digitization_status: 'indexed_only',
+      notes_so: 'Tijaabo (DEMO)',
+      notes_en: 'Test (DEMO)',
+    });
+    check('Court administrator cannot open an archive volume for another court (403)', foreignArchive.status === 403, `got ${foreignArchive.status}`);
+
+    const confidentialArchiveCreate = await courtAdmin.req('POST', '/api/v1/archives', {
+      original_case_number: 'RCMS/RC/2026/0201',
+      court_id: regionalCourtRow.id,
+      district: 'Laas Caanood',
+      archive_year: 2026,
+      volume_box_ref: 'BOX-AUDIT-2',
+      shelf_location: 'Shelf Audit',
+      title_so: 'Kayd Qarsoon (DEMO)',
+      title_en: 'Confidential archive (DEMO)',
+      confidentiality_level: 'confidential_archive',
+      retention_period: 'permanent',
+      digitization_status: 'indexed_only',
+      notes_so: 'Tijaabo (DEMO)',
+      notes_en: 'Test (DEMO)',
+    });
+    check('Court administrator cannot open a confidential archive volume (403)', confidentialArchiveCreate.status === 403, `got ${confidentialArchiveCreate.status}`);
+
+    // Database-level uniqueness backstop on case numbers
+    let duplicateBlocked = false;
+    try {
+      await auditPool.query(
+        `INSERT INTO cases (case_number, title_so, title_en, case_type, court_id, filed_by_id,
+           plaintiff_or_claimant_demo, defendant_or_respondent_demo, confidentiality_level, status,
+           filing_date, summary_so, summary_en, is_demo_data)
+         SELECT case_number, 'Dup (DEMO)', 'Dup (DEMO)', case_type, court_id, filed_by_id,
+           'Dup', 'Dup', 'public_record', 'registered', CURRENT_DATE, 'Dup', 'Dup', TRUE
+         FROM cases LIMIT 1`
+      );
+    } catch (err) {
+      duplicateBlocked = (err as { code?: string }).code === '23505';
+    }
+    check('Database rejects duplicate case numbers (unique constraint)', duplicateBlocked);
+
+    // Concurrent reschedule collision on one slot
+    const slotA = await judge.req('POST', '/api/v1/hearings', {
+      case_id: anyCaseId,
+      courtroom: 'Qolka RACE-PATCH',
+      presiding_judge_id: judgeMe.body?.user?.id,
+      scheduled_date: '2027-04-10',
+      scheduled_time: '09:00',
+      duration_minutes: 45,
+      hearing_type: 'case_management',
+    });
+    const slotB = await judge.req('POST', '/api/v1/hearings', {
+      case_id: anyCaseId,
+      courtroom: 'Qolka RACE-PATCH',
+      presiding_judge_id: judgeMe.body?.user?.id,
+      scheduled_date: '2027-04-11',
+      scheduled_time: '09:00',
+      duration_minutes: 45,
+      hearing_type: 'case_management',
+    });
+    const patchTargets = [slotA.body?.hearing?.id, slotB.body?.hearing?.id].filter(Boolean);
+    if (patchTargets.length === 2) {
+      const reschedule = (id: string) =>
+        judge.req('PATCH', `/api/v1/hearings/${id}`, {
+          scheduled_date: '2027-04-12',
+          scheduled_time: '09:00',
+          duration_minutes: 45,
+        });
+      const patchResults = await Promise.all(patchTargets.map((id) => reschedule(String(id))));
+      const patchStatuses = patchResults.map((r) => r.status).sort();
+      check(
+        'Concurrent reschedules cannot double-book one slot (200 + 409)',
+        patchStatuses[0] === 200 && patchStatuses[1] === 409,
+        `statuses=${patchStatuses.join(',')}`
+      );
+    } else {
+      check('Reschedule race prerequisite hearings created', false, 'hearing creation failed');
+    }
 
     // 16. Logout revokes session
     const logoutClient = makeClient(base);

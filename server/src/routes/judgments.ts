@@ -2,6 +2,7 @@ import { Router, type Request, type Response, type NextFunction } from 'express'
 import { z } from 'zod';
 import { isJudicialOfficerRole } from '@rcms/shared';
 import { requireAuth, requirePermission, denyAndAudit } from '../middleware/auth.js';
+import { canMutateCase } from '../security/courtScope.js';
 import { getPool } from '../db/postgres.js';
 import { recordAuditEvent } from '../security/audit.js';
 import { getActiveGrantCaseIds, isConfidentialHidden, isPrivilegedForCase } from '../security/guards.js';
@@ -153,6 +154,17 @@ judgmentsRouter.post('/', requirePermission('judgments:record'), async (req: Req
       return;
     }
 
+    if (!canMutateCase(req.user!, { court_id: String(kase.court_id), assigned_judge_id: kase.assigned_judge_id ?? null })) {
+      await denyAndAudit(req, res, {
+        action: 'JUDGMENT_RECORD_DENIED',
+        entityType: 'case',
+        entityId: String(kase.id),
+        reason: 'Judgments may only be recorded for cases of your own court or cases assigned to you (the Chief Justice may record region-wide).',
+        details: { actorCourt: req.user!.court_id, caseCourt: kase.court_id },
+      });
+      return;
+    }
+
     const presidingId = d.presiding_judge_id ?? req.user!.id;
     const judgeRes = await pool.query('SELECT role, status FROM users WHERE id = $1', [presidingId]);
     if (judgeRes.rows.length === 0 || !isJudicialOfficerRole(judgeRes.rows[0].role as never)) {
@@ -163,34 +175,57 @@ judgmentsRouter.post('/', requirePermission('judgments:record'), async (req: Req
       res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Presiding judge account is not active.' });
       return;
     }
+    const presidingCourt = await pool.query('SELECT court_id FROM users WHERE id = $1', [presidingId]);
+    if (!presidingCourt.rows[0]?.court_id || String(presidingCourt.rows[0].court_id) !== String(kase.court_id)) {
+      res.status(400).json({ error: 'JUDGE_COURT_MISMATCH', message: 'The presiding judge must belong to the court that owns the case.' });
+      return;
+    }
 
     const courtCodeRes = await pool.query('SELECT code FROM courts WHERE id = $1', [kase.court_id]);
     const courtCode = courtCodeRes.rows[0]?.code ?? 'RC';
     const year = new Date().getFullYear();
-    const seq = await pool.query('SELECT COUNT(*)::int AS c FROM judgments WHERE court_id = $1', [kase.court_id]);
-    const judgmentNumber = `JDG/${courtCode}/${year}/${String(Number(seq.rows[0].c) + 1).padStart(4, '0')}`;
 
-    const inserted = await pool.query(
-      `INSERT INTO judgments (
-         judgment_number, case_id, court_id, presiding_judge_id, judgment_type,
-         title_so, title_en, legal_basis_so, legal_basis_en, operative_text_so, operative_text_en,
-         status, recorded_by_id, is_demo_data
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'draft_pending_signature',$12,TRUE) RETURNING id`,
-      [
-        judgmentNumber,
-        d.case_id,
-        kase.court_id,
-        presidingId,
-        d.judgment_type,
-        d.title_so,
-        d.title_en,
-        d.legal_basis_so,
-        d.legal_basis_en,
-        d.operative_text_so,
-        d.operative_text_en,
-        req.user!.id,
-      ]
-    );
+    // Serialize per-court judgment numbering (MAX suffix + advisory lock) to avoid collisions.
+    let judgmentNumber = '';
+    const seqClient = await pool.connect();
+    let inserted;
+    try {
+      await seqClient.query('BEGIN');
+      await seqClient.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`judgment-seq:${kase.court_id}`]);
+      const seq = await seqClient.query(
+        `SELECT COALESCE(MAX((regexp_match(judgment_number, '([0-9]+)$'))[1]::int), 0)::int AS n
+         FROM judgments WHERE court_id = $1`,
+        [kase.court_id]
+      );
+      judgmentNumber = `JDG/${courtCode}/${year}/${String(Number(seq.rows[0].n) + 1).padStart(4, '0')}`;
+      inserted = await seqClient.query(
+        `INSERT INTO judgments (
+           judgment_number, case_id, court_id, presiding_judge_id, judgment_type,
+           title_so, title_en, legal_basis_so, legal_basis_en, operative_text_so, operative_text_en,
+           status, recorded_by_id, is_demo_data
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'draft_pending_signature',$12,TRUE) RETURNING id`,
+        [
+          judgmentNumber,
+          d.case_id,
+          kase.court_id,
+          presidingId,
+          d.judgment_type,
+          d.title_so,
+          d.title_en,
+          d.legal_basis_so,
+          d.legal_basis_en,
+          d.operative_text_so,
+          d.operative_text_en,
+          req.user!.id,
+        ]
+      );
+      await seqClient.query('COMMIT');
+    } catch (seqErr) {
+      await seqClient.query('ROLLBACK').catch(() => undefined);
+      throw seqErr;
+    } finally {
+      seqClient.release();
+    }
     const fetched = await pool.query(`${JUDGMENT_SELECT} WHERE j.id = $1`, [inserted.rows[0].id]);
     const judgment = mapJudgment(fetched.rows[0], true);
     await recordAuditEvent({
@@ -244,6 +279,16 @@ judgmentsRouter.post('/:id/approve', requirePermission('judgments:approve'), asy
         entityType: 'judgment',
         entityId: String(existing.id),
         reason: 'This judgment belongs to a confidential case sealed from your account.',
+      });
+      return;
+    }
+    if (!canMutateCase(req.user!, { court_id: String(existing.court_id), assigned_judge_id: (existing.case_assigned_judge_id as string | null) ?? null })) {
+      await denyAndAudit(req, res, {
+        action: 'JUDGMENT_APPROVE_DENIED',
+        entityType: 'judgment',
+        entityId: String(existing.id),
+        reason: 'Only the court that owns the case, its judicial author/presiding judge, or the Chief Justice may approve this judgment.',
+        details: { actorCourt: req.user!.court_id, judgmentCourt: existing.court_id },
       });
       return;
     }
@@ -360,6 +405,16 @@ judgmentsRouter.patch('/:id/revise', requirePermission('judgments:record'), asyn
     }
     if (existing.status === 'sealed') {
       res.status(409).json({ error: 'CONFLICT', message: 'Sealed judgments cannot be revised.' });
+      return;
+    }
+    if (!canMutateCase(req.user!, { court_id: String(existing.court_id), assigned_judge_id: (existing.case_assigned_judge_id as string | null) ?? null })) {
+      await denyAndAudit(req, res, {
+        action: 'JUDGMENT_REVISE_DENIED',
+        entityType: 'judgment',
+        entityId: String(existing.id),
+        reason: 'Judgments may only be revised by the court that owns the case, its judicial author/presiding judge, or the Chief Justice.',
+        details: { actorCourt: req.user!.court_id, judgmentCourt: existing.court_id },
+      });
       return;
     }
     const parsed = reviseSchema.safeParse(req.body ?? {});

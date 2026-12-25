@@ -44,10 +44,23 @@ export function createApp(): express.Express {
       crossOriginResourcePolicy: { policy: 'same-site' },
     })
   );
+  // Credentialed CORS is same-origin only by default. Additional trusted origins must be
+  // explicitly listed in CORS_ALLOWED_ORIGINS (comma-separated) — no origin reflection.
+  const allowedOrigins = (process.env.CORS_ALLOWED_ORIGINS ?? '')
+    .split(',')
+    .map((o) => o.trim())
+    .filter(Boolean);
   app.use(
     cors({
-      origin: true,
+      origin: (origin, callback) => {
+        if (!origin) {
+          callback(null, true);
+          return;
+        }
+        callback(null, allowedOrigins.includes(origin));
+      },
       credentials: true,
+      methods: ['GET', 'POST', 'PATCH', 'PUT', 'DELETE', 'OPTIONS'],
     })
   );
   app.use(express.json({ limit: '2mb' }));
@@ -129,6 +142,15 @@ export function createApp(): express.Express {
           ? `Uploaded file exceeds the maximum size of ${Math.round(config.storage.maxUploadBytes / (1024 * 1024))} MB.`
           : err.message;
       res.status(400).json({ error: 'UPLOAD_ERROR', message });
+      return;
+    }
+    const parseErr = err as { type?: string; status?: number };
+    if (parseErr.type === 'entity.parse.failed') {
+      res.status(400).json({ error: 'INVALID_JSON', message: 'The request body is not valid JSON.' });
+      return;
+    }
+    if (parseErr.type === 'entity.too.large') {
+      res.status(413).json({ error: 'PAYLOAD_TOO_LARGE', message: 'The request body exceeds the permitted size.' });
       return;
     }
     const pgErr = err as { code?: string; message?: string };

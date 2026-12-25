@@ -2,6 +2,7 @@ import { Router, type Request, type Response, type NextFunction } from 'express'
 import { z } from 'zod';
 import { courtLevelRank, isJudicialOfficerRole } from '@rcms/shared';
 import { requireAuth, requirePermission, denyAndAudit } from '../middleware/auth.js';
+import { canMutateCase, canAdjudicateAppeal } from '../security/courtScope.js';
 import { getPool } from '../db/postgres.js';
 import { recordAuditEvent } from '../security/audit.js';
 import { dateOnly, getActiveGrantCaseIds, isConfidentialHidden, isPrivilegedForCase } from '../security/guards.js';
@@ -139,6 +140,17 @@ appealsRouter.post('/', requirePermission('appeals:file'), async (req: Request, 
       return;
     }
 
+    if (!canMutateCase(req.user!, { court_id: String(kase.court_id), assigned_judge_id: kase.assigned_judge_id ?? null })) {
+      await denyAndAudit(req, res, {
+        action: 'APPEAL_FILE_DENIED',
+        entityType: 'case',
+        entityId: String(kase.id),
+        reason: 'Appeals may only be filed for cases of your own court or cases assigned to you (the Chief Justice may file region-wide).',
+        details: { actorCourt: req.user!.court_id, caseCourt: kase.court_id },
+      });
+      return;
+    }
+
     const judgmentRes = await pool.query('SELECT * FROM judgments WHERE id = $1', [d.appealed_judgment_id]);
     if (judgmentRes.rows.length === 0) {
       res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Appealed judgment does not exist.' });
@@ -185,31 +197,47 @@ appealsRouter.post('/', requirePermission('appeals:file'), async (req: Request, 
     }
 
     const year = new Date().getFullYear();
-    const seq = await pool.query('SELECT COUNT(*)::int AS c FROM appeals');
-    const appealNumber = `APL/CA/${year}/${String(Number(seq.rows[0].c) + 1).padStart(4, '0')}`;
     const filedDate = d.filed_date ?? new Date().toISOString().slice(0, 10);
 
-    const inserted = await pool.query(
-      `INSERT INTO appeals (
-         appeal_number, original_case_id, appealed_judgment_id, originating_court_id, appellate_court_id,
-         appellant_demo, respondent_demo, grounds_so, grounds_en, assigned_judge_id, status,
-         filed_by_id, filed_date, is_demo_data
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'filed_pending_review',$11,$12,TRUE) RETURNING id`,
-      [
-        appealNumber,
-        d.original_case_id,
-        d.appealed_judgment_id,
-        kase.court_id,
-        d.appellate_court_id,
-        d.appellant_demo,
-        d.respondent_demo,
-        d.grounds_so,
-        d.grounds_en,
-        d.assigned_judge_id ?? null,
-        req.user!.id,
-        filedDate,
-      ]
-    );
+    // Appeal numbers are allocated under an advisory lock from the highest existing suffix.
+    let appealNumber = '';
+    const seqClient = await pool.connect();
+    let inserted;
+    try {
+      await seqClient.query('BEGIN');
+      await seqClient.query("SELECT pg_advisory_xact_lock(hashtext('appeal-seq'))");
+      const seq = await seqClient.query(
+        `SELECT COALESCE(MAX((regexp_match(appeal_number, '([0-9]+)$'))[1]::int), 0)::int AS n FROM appeals`
+      );
+      appealNumber = `APL/CA/${year}/${String(Number(seq.rows[0].n) + 1).padStart(4, '0')}`;
+      inserted = await seqClient.query(
+        `INSERT INTO appeals (
+           appeal_number, original_case_id, appealed_judgment_id, originating_court_id, appellate_court_id,
+           appellant_demo, respondent_demo, grounds_so, grounds_en, assigned_judge_id, status,
+           filed_by_id, filed_date, is_demo_data
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'filed_pending_review',$11,$12,TRUE) RETURNING id`,
+        [
+          appealNumber,
+          d.original_case_id,
+          d.appealed_judgment_id,
+          kase.court_id,
+          d.appellate_court_id,
+          d.appellant_demo,
+          d.respondent_demo,
+          d.grounds_so,
+          d.grounds_en,
+          d.assigned_judge_id ?? null,
+          req.user!.id,
+          filedDate,
+        ]
+      );
+      await seqClient.query('COMMIT');
+    } catch (seqErr) {
+      await seqClient.query('ROLLBACK').catch(() => undefined);
+      throw seqErr;
+    } finally {
+      seqClient.release();
+    }
     await pool.query(`UPDATE cases SET status = 'appealed', updated_at = NOW() WHERE id = $1 AND status NOT IN ('archived')`, [d.original_case_id]);
     const fetched = await pool.query(`${APPEAL_SELECT} WHERE a.id = $1`, [inserted.rows[0].id]);
     const appeal = mapAppeal(fetched.rows[0], true);
@@ -265,6 +293,16 @@ appealsRouter.post('/:id/adjudicate', requirePermission('appeals:adjudicate'), a
         entityType: 'appeal',
         entityId: String(existing.id),
         reason: 'This appeal belongs to a confidential case sealed from your account.',
+      });
+      return;
+    }
+    if (!canAdjudicateAppeal(req.user!, { appellate_court_id: String(existing.appellate_court_id), assigned_judge_id: (existing.assigned_judge_id as string | null) ?? null })) {
+      await denyAndAudit(req, res, {
+        action: 'APPEAL_ADJUDICATE_DENIED',
+        entityType: 'appeal',
+        entityId: String(existing.id),
+        reason: 'Appellate decisions may only be recorded by the court seized of the appeal (or the Chief Justice).',
+        details: { actorCourt: req.user!.court_id, appellateCourt: existing.appellate_court_id },
       });
       return;
     }
@@ -592,6 +630,16 @@ appealsRouter.post('/:id/transfer', requirePermission('appeals:adjudicate'), asy
         entityType: 'appeal',
         entityId: req.params.id,
         reason: 'This appeal belongs to a confidential case sealed from your account.',
+      });
+      return;
+    }
+    if (!canAdjudicateAppeal(req.user!, { appellate_court_id: String(row.appellate_court_id), assigned_judge_id: (row.assigned_judge_id as string | null) ?? null })) {
+      await denyAndAudit(req, res, {
+        action: 'APPEAL_TRANSFER_DENIED',
+        entityType: 'appeal',
+        entityId: String(row.id),
+        reason: 'Appeal transfers may only be authorized by the court currently seized of the appeal (or the Chief Justice).',
+        details: { actorCourt: req.user!.court_id, appellateCourt: row.appellate_court_id },
       });
       return;
     }

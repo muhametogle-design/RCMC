@@ -110,6 +110,61 @@ export interface UploadValidation {
   reason?: string;
 }
 
+const SIGNATURES: Record<string, (buf: Buffer) => boolean> = {
+  '.pdf': (b) => b.subarray(0, 5).toString('latin1') === '%PDF-',
+  '.jpg': (b) => b.length > 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff,
+  '.jpeg': (b) => b.length > 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff,
+  '.png': (b) => b.length > 8 && b.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])),
+  '.tif': (b) => b.length > 4 && (b.subarray(0, 4).toString('latin1') === 'II*\0' || b.subarray(0, 4).toString('latin1') === 'MM\0*'),
+  '.tiff': (b) => b.length > 4 && (b.subarray(0, 4).toString('latin1') === 'II*\0' || b.subarray(0, 4).toString('latin1') === 'MM\0*'),
+  '.webp': (b) => b.length > 12 && b.subarray(0, 4).toString('latin1') === 'RIFF' && b.subarray(8, 12).toString('latin1') === 'WEBP',
+  // OOXML (docx/xlsx) and plain zip archives share the ZIP local-file signature.
+  '.zip': (b) => b.length > 4 && b.subarray(0, 4).equals(Buffer.from([0x50, 0x4b, 0x03, 0x04])),
+  '.docx': (b) => b.length > 4 && b.subarray(0, 4).equals(Buffer.from([0x50, 0x4b, 0x03, 0x04])),
+  '.xlsx': (b) => b.length > 4 && b.subarray(0, 4).equals(Buffer.from([0x50, 0x4b, 0x03, 0x04])),
+  // Legacy MS Office (OLE compound file).
+  '.doc': (b) => b.length > 8 && b.subarray(0, 8).equals(Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1])),
+  '.xls': (b) => b.length > 8 && b.subarray(0, 8).equals(Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1])),
+};
+
+/** Plain-text formats must decode as UTF-8 and must not contain NUL bytes. */
+function isPlainText(buf: Buffer): boolean {
+  if (buf.includes(0)) return false;
+  const decoded = buf.toString('utf8');
+  return !decoded.includes('\uFFFD');
+}
+
+/**
+ * Content sniffing: the bytes must match the claimed extension. This blocks executable or
+ * script payloads renamed to .pdf/.jpg and cannot be bypassed by a forged multipart MIME type.
+ */
+export function validateUploadContent(originalFilename: string, buffer: Buffer): UploadValidation {
+  const ext = path.extname(originalFilename || '').toLowerCase();
+  if (ext === '.txt' || ext === '.csv') {
+    return isPlainText(buffer) ? { valid: true } : { valid: false, reason: 'The text file is not valid UTF-8 text.' };
+  }
+  const check = SIGNATURES[ext];
+  if (!check) {
+    return { valid: false, reason: `File type ${ext} is not on the accepted document list.` };
+  }
+  if (!check(buffer)) {
+    return { valid: false, reason: `The uploaded content does not match the declared file type (${ext}).` };
+  }
+  return { valid: true };
+}
+
+/** Strip control characters and header-breaking characters from a filename used in headers. */
+export function sanitizeDownloadFilename(originalFilename: string): string {
+  const cleaned = String(originalFilename || 'document')
+    .replace(/[\r\n\t]/g, ' ')
+    .replace(/["\\]/g, '_')
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u001f\u007f]/g, '')
+    .trim()
+    .slice(0, 180);
+  return cleaned || 'document';
+}
+
 /** Allow-list validation for uploaded court documents (extension + MIME + size). */
 export function validateUploadFile(originalFilename: string, mimeType: string, sizeBytes: number): UploadValidation {
   if (!Number.isFinite(sizeBytes) || sizeBytes <= 0) {
