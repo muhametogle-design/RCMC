@@ -14,9 +14,12 @@
     "dev": "tsx watch server/src/index.ts",
     "db:migrate": "tsx server/src/db/cli-migrate.ts",
     "db:seed": "tsx server/src/db/cli-seed.ts",
-    "test": "tsx server/src/tests/integration.test.ts"
+    "test": "tsx server/src/tests/integration.test.ts",
+    "test:e2e": "playwright test --config e2e/playwright.config.ts",
+    "db:restore-drill": "tsx scripts/restore-drill.ts"
   },
   "devDependencies": {
+    "@playwright/test": "^1.66.1",
     "tsx": "^4.19.2",
     "typescript": "^5.7.2"
   },

@@ -177,7 +177,7 @@ Notable separation-of-duties rules:
 
 ## 7. Production hardening checklist (before any real deployment)
 
-1. Set `DATABASE_URL` to a managed PostgreSQL 16+ (TLS), `FORCE_SECURE_COOKIES=true`, terminate HTTPS in front (reverse proxy / load balancer), and enable HSTS at the proxy.
+1. Set `DATABASE_URL` (owner, migrations only) and `RCMS_RUNTIME_DATABASE_URL` (least-privilege runtime role) to a managed PostgreSQL 16+ (TLS), terminate HTTPS in front (reverse proxy / load balancer), and enable HSTS at the proxy. Session cookies are `Secure` whenever `NODE_ENV=production`.
 2. Rotate and inject real `RCMS_SESSION_SECRET` / `RCMS_AUDIT_SECRET` (≥32 random bytes, KMS/HSM-backed in a mature deployment); never reuse demo defaults. Consider Argon2id + pepper.
 3. Install `postgresql-client` so backups use native `pg_dump`; schedule nightly backups off-host (object storage with versioning + immutability), test restores quarterly, encrypt at rest (AES-256 volume/KMS), define RPO/RTO drills.
 4. Move document storage to encrypted object storage with signed, short-lived download URLs (or keep private-disk model behind the API as-is).

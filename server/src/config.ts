@@ -11,6 +11,13 @@ export const REPO_ROOT = path.resolve(__dirname, '../..');
 export const config = {
   env: process.env.NODE_ENV || 'development',
   port: Number(process.env.PORT || 3000),
+  trustProxy: (() => {
+    const raw = process.env.RCMS_TRUST_PROXY;
+    if (raw === undefined) return 1;
+    if (raw === 'false') return false;
+    if (/^\d+$/.test(raw)) return Number(raw);
+    return raw;
+  })(),
   host: '0.0.0.0',
   databaseUrl: process.env.DATABASE_URL || '',
   embeddedPg: {
@@ -20,8 +27,29 @@ export const config = {
     password: process.env.PGPASSWORD || 'rcms_local_dev_password_change_in_prod',
     database: process.env.PGDATABASE || 'rcms_sool',
   },
+  // Least-privilege runtime role. The application connects with this role; migrations,
+  // seeding and backups use the owner connection. In production the password must be set
+  // explicitly (see validateRuntimeConfig in security/envValidation.ts).
+  database: {
+    runtimeRole: process.env.RCMS_DB_RUNTIME_ROLE || 'rcms_app_runtime',
+    runtimePassword: process.env.RCMS_APP_DB_PASSWORD || 'rcms_app_dev_password_change_in_prod',
+    runtimeUrl: process.env.RCMS_RUNTIME_DATABASE_URL || '',
+    enableRuntimeRole: process.env.RCMS_DISABLE_RUNTIME_ROLE !== 'true',
+  },
+  backup: {
+    encryptionKey: process.env.RCMS_BACKUP_ENCRYPTION_KEY || 'rcms-demo-backup-key-change-in-production',
+    retentionDays: Number(process.env.RCMS_BACKUP_RETENTION_DAYS || 30),
+    maxFiles: Number(process.env.RCMS_BACKUP_MAX_FILES || 30),
+  },
   sessionCookieName: 'rcms_session',
   sessionTtlHours: Number(process.env.SESSION_TTL_HOURS || 8),
+  sessionIdleMinutes: Number(process.env.SESSION_IDLE_MINUTES || 30),
+  demoMode: process.env.RCMS_ENABLE_DEMO_MODE
+    ? process.env.RCMS_ENABLE_DEMO_MODE === 'true'
+    : (process.env.NODE_ENV || 'development') !== 'production',
+  rateLimit: {
+    perMinute: Number(process.env.RCMS_RATE_LIMIT_PER_MINUTE || 300),
+  },
   jwtSecret:
     process.env.RCMS_SESSION_SECRET || 'rcms-sool-demo-session-secret-rotate-in-production-2026',
   auditHmacSecret:

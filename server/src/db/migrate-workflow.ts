@@ -1,4 +1,5 @@
-import { getPool } from './postgres.js';
+import type pg from 'pg';
+import { getOwnerPool } from './postgres.js';
 
 /**
  * Migration 002 — interactive workflow modules (purely additive).
@@ -9,8 +10,8 @@ import { getPool } from './postgres.js';
  * modified, and no existing constraint is replaced: `cases.status` keeps its
  * original CHECK values so previously seeded DEMO DATA stays valid.
  */
-export async function runWorkflowMigrations(): Promise<void> {
-  const pool = getPool();
+export async function runWorkflowMigrations(target?: pg.Pool): Promise<void> {
+  const pool = target ?? getOwnerPool();
 
   await pool.query(`
     /* ---------- Registrar review decisions ---------- */

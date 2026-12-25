@@ -1,7 +1,7 @@
 import { Router, type Request, type Response, type NextFunction } from 'express';
 import { z } from 'zod';
 import { requireAuth, requirePermission, denyAndAudit } from '../middleware/auth.js';
-import { canMutateCase, canRegisterInCourt } from '../security/courtScope.js';
+import { canMutateCase, canRegisterInCourt, hasRegionWideReadAccess } from '../security/courtScope.js';
 import { getPool } from '../db/postgres.js';
 import { recordAuditEvent } from '../security/audit.js';
 import { archiveLevelToConfidentiality, fetchCaseAccessContext, getActiveGrantCaseIds, isPrivilegedForArchive, isPrivilegedForCase } from '../security/guards.js';
@@ -109,6 +109,9 @@ archivesRouter.get('/', requirePermission('archives:view'), async (req: Request,
         OR cs2.case_number ILIKE ${p} OR cs2.plaintiff_or_claimant_demo ILIKE ${p} OR cs2.defendant_or_respondent_demo ILIKE ${p})`);
     }
     if (typeof req.query.court_id === 'string' && req.query.court_id) add('a.court_id = $?', req.query.court_id);
+    // Read isolation: archives are regional records, so only the regional oversight roles
+    // (Chief Justice, System Administrator, Records Officer) may search across courts.
+    if (!hasRegionWideReadAccess(req.user!)) add('a.court_id = $?', req.user!.court_id);
     if (typeof req.query.year === 'string' && /^\d{4}$/.test(req.query.year)) add('a.archive_year = $?', Number(req.query.year));
     if (typeof req.query.case_type === 'string' && req.query.case_type && req.query.case_type !== 'all') add('cs2.case_type = $?', req.query.case_type);
     if (typeof req.query.confidentiality === 'string' && req.query.confidentiality && req.query.confidentiality !== 'all') {
@@ -139,6 +142,16 @@ archivesRouter.get('/:id', requirePermission('archives:view'), async (req: Reque
       return;
     }
     const row = resDb.rows[0];
+    if (!hasRegionWideReadAccess(req.user!) && String(row.court_id) !== req.user!.court_id) {
+      await denyAndAudit(req, res, {
+        action: 'ARCHIVE_READ_DENIED',
+        entityType: 'digital_archive',
+        entityId: String(row.id),
+        reason: 'This archive belongs to another court. Archive records are isolated to the owning court unless regional oversight authority applies.',
+        details: { archiveCourt: row.court_id, actorCourt: req.user!.court_id },
+      });
+      return;
+    }
     const privileged = await privilegeForArchive(req, row, grants);
     const level = archiveLevelToConfidentiality(String(row.confidentiality_level));
     if (level === 'confidential' && !privileged) {

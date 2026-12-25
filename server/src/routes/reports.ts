@@ -4,16 +4,34 @@ import { requireAuth, requirePermission } from '../middleware/auth.js';
 import { getPool } from '../db/postgres.js';
 import { recordAuditEvent } from '../security/audit.js';
 import { getActiveGrantCaseIds, isConfidentialHidden } from '../security/guards.js';
+import { canReadCaseRecord, hasRegionWideReadAccess } from '../security/courtScope.js';
 
 export const reportsRouter = Router();
 
+/**
+ * Case ids that feed every dashboard/report aggregate. Two independent filters apply:
+ *  1. Court-level read isolation — court staff only aggregate their own court, their assigned
+ *     cases and explicitly authorized cases; regional oversight roles aggregate the region.
+ *  2. Confidentiality — sealed cases the caller may not see are dropped and only counted in
+ *     `hiddenCount` when they would otherwise have been readable.
+ */
 async function visibleCaseIds(req: Request): Promise<{ ids: string[]; hiddenCount: number; grants: Set<string> }> {
   const pool = getPool();
   const grants = await getActiveGrantCaseIds(req.user!.id);
-  const res = await pool.query('SELECT id, confidentiality_level, assigned_judge_id, filed_by_id FROM cases');
+  const regionWide = hasRegionWideReadAccess(req.user!);
+  const res = await pool.query(
+    regionWide
+      ? 'SELECT id, court_id, confidentiality_level, assigned_judge_id, filed_by_id FROM cases'
+      : `SELECT id, court_id, confidentiality_level, assigned_judge_id, filed_by_id FROM cases cs
+         WHERE court_id = $1 OR assigned_judge_id = $2 OR EXISTS (
+           SELECT 1 FROM case_confidential_access g
+           WHERE g.case_id = cs.id AND g.user_id = $3 AND g.revoked_at IS NULL)`,
+    regionWide ? [] : [req.user!.court_id, req.user!.id, req.user!.id]
+  );
   const ids: string[] = [];
   let hiddenCount = 0;
   for (const row of res.rows) {
+    if (!canReadCaseRecord(req.user!, row, grants)) continue;
     if (isConfidentialHidden(req.user!, row, grants)) hiddenCount += 1;
     else ids.push(String(row.id));
   }
@@ -124,7 +142,9 @@ async function buildDashboardTasks(
       [ids]
     );
   const pendingScans = () =>
-    count(`SELECT COUNT(*)::int AS c FROM digital_archives WHERE digitization_status = 'pending_scan'`, []);
+    hasRegionWideReadAccess(user)
+      ? count(`SELECT COUNT(*)::int AS c FROM digital_archives WHERE digitization_status = 'pending_scan'`, [])
+      : count(`SELECT COUNT(*)::int AS c FROM digital_archives WHERE digitization_status = 'pending_scan' AND court_id = $1`, [user.court_id]);
   const suspendedUsers = () => count(`SELECT COUNT(*)::int AS c FROM users WHERE status = 'suspended'`, []);
 
   const tasks: TaskDef[] = [];
@@ -224,7 +244,9 @@ reportsRouter.get('/dashboard', requireAuth, requirePermission('dashboard:view')
     } catch {
       referralCount = 0;
     }
-    const archivedCount = await pool.query('SELECT COUNT(*)::int AS c FROM digital_archives');
+    const archivedCount = hasRegionWideReadAccess(req.user!)
+      ? await pool.query('SELECT COUNT(*)::int AS c FROM digital_archives')
+      : await pool.query('SELECT COUNT(*)::int AS c FROM digital_archives WHERE court_id = $1', [req.user!.court_id]);
 
     const byLevel = await pool.query(
       `SELECT c.court_level, COUNT(*)::int AS count FROM cases cs JOIN courts c ON c.id = cs.court_id
@@ -535,7 +557,9 @@ async function buildReport(req: Request) {
     `SELECT COUNT(*)::int AS c FROM appeals a JOIN cases cs ON cs.id = a.original_case_id ${where}`,
     params
   );
-  const archived = await pool.query('SELECT COUNT(*)::int AS c FROM digital_archives');
+  const archived = hasRegionWideReadAccess(req.user!)
+    ? await pool.query('SELECT COUNT(*)::int AS c FROM digital_archives')
+    : await pool.query('SELECT COUNT(*)::int AS c FROM digital_archives WHERE court_id = $1', [req.user!.court_id]);
 
   const agingRes = await pool.query(
     `SELECT

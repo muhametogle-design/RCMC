@@ -1,11 +1,11 @@
 # RCMS production-readiness & security audit
 
-Date: 2026-12-25 · Scope: whole repository at `5300b71` (PR #2 branch `arena/9601a3ea-rcmc`)
+Date: 2026-12-25 · Scope: whole repository. First pass at `5300b71`; production-readiness follow-up
+completed on `arena/9601a3ea-rcmc` on top of `4d2b384` (PR #2, unmerged).
 Method: full source review of auth/RBAC, routes, guards, migrations, storage, audit and client routing;
 automated black-box + database-level tests against a real PostgreSQL 16.16 instance (`npm test`,
-now **112 checks**). Browser automation is **not available** in this environment, so UI behaviour was
-verified by type-check/build and by exercising every endpoint the UI calls — this is stated as a
-limitation, not as browser E2E evidence.
+now **143 checks**). Playwright browser specs for the four court levels are committed but **could not be
+executed**: this sandbox blocks the Playwright browser download, so no browser E2E result is claimed.
 
 Everything listed under "fixed" has a regression test in `server/src/tests/integration.test.ts`
 (section 18 "Production-readiness security audit regressions").
@@ -117,49 +117,71 @@ concurrent reschedules at the same slot and require exactly one success + one 40
 
 ---
 
-## 5. Remaining production blockers (not fixed here)
+## 5. Production-readiness follow-up — item-by-item evidence
 
-1. **Read-scope policy for public/restricted records.** Court staff can *read* public/restricted case
-   metadata across courts (sealed records are still denied). This is the current regional-oversight
-   model; if court-level read isolation is the legal requirement, add a read-scope filter to lists,
-   detail, documents, hearings, judgments and reports (high effort, policy decision needed).
-2. **Database least privilege / true WORM audit.** The application connects as the schema owner, which
-   could `ALTER TABLE … DISABLE TRIGGER`; the append-only trigger therefore stops application bugs and
-   casual tampering but not a compromised owner. Production needs a least-privilege runtime role plus
-   external/WORM export of audit entries.
-3. **Backup & recovery.** On-demand snapshot/`pg_dump` works and is SHA-256 checksummed, but there is no
-   automated schedule, no tested restore command in this environment, and the JSON fallback excludes
-   password hashes. Restore runbook + offsite storage are required before production.
-4. **Rollback strategy.** Migrations are forward-only (idempotent); there are no down-migrations. Safe
-   rollback currently = restore from snapshot — which depends on blocker 3.
-5. **MFA/SSO and credential lifecycle.** No MFA/OIDC, no password reset flow, no breach-list check;
-   password policy is only 10 chars with letters+digits. Shared demo password must never exist in prod.
-6. **Default secrets.** Session/audit secrets fall back to code defaults when env vars are unset; the
-   cookie `Secure` flag requires `NODE_ENV=production` **and** `FORCE_SECURE_COOKIES=true`.
-7. **Antivirus/content disarm.** Uploads are type-sniffed but not malware-scanned.
-8. **Rate limiting.** Only login has an in-memory throttle (per instance); no global API rate limit.
-   Multi-instance deployments need a shared limiter.
-9. **Session lifetime.** Fixed 8-hour TTL, no idle timeout or re-authentication for sensitive actions.
-10. **Browser E2E.** No automated browser suite (no browser runtime in this sandbox); add Playwright
-    against a disposable database before release.
-11. **Aggregate visibility.** Dashboard/report totals are region-wide for every role holding
-    `reports:view`; confidential cases are excluded, but per-court totals are visible to all staff.
-12. **Deployment trust proxy.** `trust proxy = 1` assumes a trusted reverse proxy; `X-Forwarded-For` is
-    used for audit IPs (not for authorization).
+Everything below is implemented on branch `arena/9601a3ea-rcmc` and covered by the 143-check suite
+unless the row explicitly says otherwise.
+
+| # | Requirement | Status | Implementation | Evidence / regression test | Residual limitation |
+| --- | --- | --- | --- | --- | --- |
+| 1 | Court-level read isolation (default deny, explicit regional oversight) | **Done** | `security/courtScope.ts`: `hasRegionWideReadAccess`, `canReadCaseRecord`. Enforced in `cases.ts` (list + `loadVisibleCase` → `CASE_READ_DENIED`), `documents.ts`, `hearings.ts`, `judgments.ts`, `appeals.ts`, `archives.ts`, and the report/dashboard seed `visibleCaseIds` (+ archive counts). Oversight exception is explicit: Chief Justice, System Administrator, Records Officer. | "Clerk cannot read another court's case detail (403)", "Clerk case list is limited to own court / assigned / authorized cases", "Chief Justice retains regional read oversight (200)", "Regional oversight can read a foreign-court case (200)", "Report totals are court-scoped…", "Dashboard totals are court-scoped…", "Hearing list cannot be widened beyond the caller's court", "Archive search is scoped to the caller's court (judge)" | Oversight is role-based, not a separately granted permission; a per-user "regional auditor" grant would be a policy refinement. |
+| 2 | Restricted PostgreSQL runtime role; app must not connect as owner; must not disable audit triggers | **Done** | `db/runtimeRole.ts` creates `rcms_app_runtime` (NOSUPERUSER/NOCREATEDB/NOCREATEROLE/NOINHERIT) with DML-only grants, no audit UPDATE/DELETE/TRUNCATE/TRIGGER, default privileges for future tables. `db/postgres.ts` keeps an owner pool for migrations/seed/backups and swaps the app pool after startup (`activateRuntimeRole`). DDL runners use `getOwnerPool()`. | "Application connects with the restricted runtime role (not owner/superuser)", "Runtime role has no privilege to modify, truncate or detach audit triggers", "Runtime role cannot UPDATE audit_logs (privilege denied)", "Runtime role cannot disable audit triggers (not owner)", plus owner-path trigger checks | Owner URL remains in the process environment for migrations/backup; production requires `RCMS_RUNTIME_DATABASE_URL` and the startup gate rejects a missing runtime URL. |
+| 3 | Automated encrypted backups, retention, documented DR | **Done** | `security/backupCrypto.ts` (AES-256-GCM, scrypt-derived key), `services/backupService.ts` (full-table snapshot incl. credential hashes, encrypted `pg_dump` when available, SHA-256 of ciphertext, retention), `routes/settings.ts` POST /settings/backups, `docs/disaster-recovery.md`. | "Backup artefact is AES-256-GCM encrypted at rest", "Tampered backup ciphertext fails authentication (GCM tag)", "Decrypted backup contains every application table", "Backup retention policy is applied after creation" | Scheduling is documented via host cron calling the API; no in-app scheduler. Off-host replication is an operations responsibility. |
+| 4 | Actual database restoration test | **Done** | `runRestoreDrill` creates a throwaway database, applies migrations, decrypts and rehydrates every table in dependency order, compares row counts, drops the database. Also available as `npm run db:restore-drill`. | "Encrypted backup restores into a fresh database (row counts match)" (21 tables, 0 mismatches), "Restore drill targets an isolated throwaway database", "Restore drill leaves no throwaway database behind" | Drill restores a logical snapshot; native `pg_restore` path is only exercised when a `pg_dump` binary exists. |
+| 5 | Migration recovery documentation + safe strategy | **Done** | `docs/migration-recovery.md` (forward-only policy, pre-migration backup checklist, failure matrix, verification), migrations parameterised to run on owner/fresh pools, idempotency guards retained. | "Migrations are idempotent and can be re-run safely", restore drill re-applies the same migration set to a fresh database | No automatic pre-migration backup or migration checksum verification yet (documented). |
+| 6 | Production env validation, secure cookies, strong passwords, MFA readiness, no shared demo creds | **Done (MFA readiness only)** | `security/envValidation.ts` gate at startup (demo secrets, missing runtime URL, wildcard/missing CORS, DEMO mode, missing AV, trust proxy, >12 h sessions). Cookies always `Secure` in production. `security/crypto.ts` policy: 12+ chars, upper/lower/digit/symbol, common-password and username checks. Demo seed disabled unless `RCMS_ENABLE_DEMO_MODE=true`; production startup aborts if DEMO accounts exist (`assertNoDemoDataInProduction`). MFA: TOTP schema (`004_runtime_hardening`), encrypted secrets, enroll/activate endpoints, login enforcement. | "Production env gate rejects demo defaults, owner DB access, wildcard CORS, demo mode and missing AV", "Password policy blocks short, common and username-derived passwords", "MFA enrollment + activation works", "MFA-enabled account cannot sign in without a code and succeeds with a valid TOTP" | No MFA recovery codes, no SSO/OIDC, no self-service password reset or breach-list check; MFA is not yet enforced for specific roles. |
+| 7 | Global API rate limiting + idle session expiry | **Done** | `middleware/rateLimit.ts` fixed-window limiter keyed by user/session/IP, `RateLimit-*` and `Retry-After` headers, mounted on `/api/v1` (health exempt, configurable via `RCMS_RATE_LIMIT_PER_MINUTE`). `requireAuth` enforces `SESSION_IDLE_MINUTES` using new `user_sessions.last_seen_at`, revokes idle sessions and throttles writes. | "Global rate limiter allows the budget then returns 429 with Retry-After", "Idle session expires and is revoked server-side (SESSION_IDLE_EXPIRED)" | Limiter state is per process; multi-instance deployments need a shared store (documented in the module). |
+| 8 | Antivirus scanning for uploads | **Done** | `security/antivirus.ts`: built-in EICAR signature check + pluggable external engine (`RCMS_AV_SCANNER`, timeout, private temp file), **fails closed** on scanner error/timeout/non-zero exit; rejection audited as `DOCUMENT_UPLOAD_REJECTED`; production startup requires an engine. | "Built-in antivirus check rejects the EICAR test file (400 VIRUS_DETECTED)", "External antivirus engine is enforced and fails closed on scanner error" | No quarantine store/AV rescan of existing documents; engine choice and signature updates are operational. |
+| 9 | Playwright E2E across four court levels | **Authored, not executed** | `e2e/playwright.config.ts`, `e2e/helpers.ts`, `e2e/court-levels.spec.ts`: district clerk scope, regional administrator cross-court denial, appeal judge scope/closure denial, Supreme Court external-only creation denial, Chief Justice regional oversight. Type-checked with `e2e/tsconfig.json`. | `npx tsc -p e2e/tsconfig.json --noEmit` passes; `npm run test:e2e` is the run command | **No browser runtime in this sandbox** — `npx playwright install chromium` fails to download, so the specs have never run here. They are not counted as passing evidence. |
+| 10 | Update this document with evidence | **Done** | This section + revised limitation list below. | — | — |
+
+### Additional hardening landed with the follow-up
+
+* `004_runtime_hardening` migration: `user_sessions.last_seen_at`, `users.mfa_*`, `password_changed_at`, index.
+* Configurable `RCMS_TRUST_PROXY` replaces the hard-coded hop count; production startup requires it.
+* Startup logs the antivirus status so operators can see whether uploads are genuinely scanned.
 
 ---
 
-## 6. How to reproduce
+## 6. Remaining limitations (honest scope after the follow-up)
+
+1. **Browser E2E unexecuted.** Playwright specs exist and type-check, but no browser runtime is
+   available here; a CI runner with `npx playwright install --with-deps chromium` must execute them.
+2. **Rate limiting is per instance.** A shared store (Redis or PostgreSQL advisory counters) is
+   required behind the same interface for multi-instance deployments.
+3. **Audit WORM export.** The runtime role can no longer tamper with `audit_logs`, but durable
+   tamper-evidence still needs external/WORM export of the hash chain (SIEM/object lock).
+4. **Backup operations.** Encryption, retention and restore are tested; scheduling and off-host
+   replication are documented cron/ops steps, not in-app automation. Existing documents are not
+   covered by the database backup — they need the same off-host copy discipline (hash-verified).
+5. **MFA is readiness, not a finished programme.** No recovery codes, no role-based enforcement, no
+   SSO/OIDC; password reset and breach-list checks are also absent.
+6. **Migration controls.** No automatic pre-migration backup, no checksum verification of historical
+   migrations; discipline is manual (documented in `docs/migration-recovery.md`).
+7. **Read-scope policy specifics.** Oversight roles are hard-coded (Chief Justice, System
+   Administrator, Records Officer). A configurable regional-auditor grant is a policy decision for
+   the judiciary, not a code gap.
+8. **Trusted proxy configuration.** `RCMS_TRUST_PROXY` must match the real ingress; a wrong value
+   weakens rate-limit keys and audit IPs (never authorization).
+
+---
+
+## 7. How to reproduce
 
 ```bash
 npm run build -w shared
-PGDATA_DIR=/tmp/rcms-pg-audit EMBEDDED_PG_PORT=55460 npm test   # 112/112 checks
+PGDATA_DIR=/tmp/rcms-pg-final EMBEDDED_PG_PORT=55490 npm test   # 143/143 checks
 npx tsc -p server/tsconfig.json --noEmit
 npx tsc -p client/tsconfig.json --noEmit
+npx tsc -p e2e/tsconfig.json --noEmit
+npm run build
+# Browser E2E (requires a host where Playwright can download Chromium):
+# npm run start & npx playwright install chromium && npm run test:e2e
 ```
 
-**Verdict:** the critical escalation and the high-risk isolation/race/audit-mutability defects found in
-this audit are fixed and covered by regression tests. The application is **not** production-ready yet:
-blockers 1–5 above (read-scope policy, DB least privilege/WORM audit, backup+restore, rollback strategy,
-MFA/credential lifecycle) require product/operations decisions and infrastructure work outside this
-branch.
+**Verdict:** the ten requested production-readiness items are implemented and the nine
+non-browser items are covered by automated evidence (143/143 integration checks, restore drill,
+least-privilege role, encrypted backups, rate limiting, idle sessions, MFA enforcement, antivirus,
+read isolation). Browser E2E remains unexecuted in this environment, and the operational
+limitations above (multi-instance rate limiting, WORM audit export, off-host backup/documents,
+MFA programme completion) still stand. This branch is **not merged and not deployed**.

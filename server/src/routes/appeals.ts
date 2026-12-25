@@ -2,7 +2,7 @@ import { Router, type Request, type Response, type NextFunction } from 'express'
 import { z } from 'zod';
 import { courtLevelRank, isJudicialOfficerRole } from '@rcms/shared';
 import { requireAuth, requirePermission, denyAndAudit } from '../middleware/auth.js';
-import { canMutateCase, canAdjudicateAppeal } from '../security/courtScope.js';
+import { canMutateCase, canAdjudicateAppeal, hasRegionWideReadAccess } from '../security/courtScope.js';
 import { getPool } from '../db/postgres.js';
 import { recordAuditEvent } from '../security/audit.js';
 import { dateOnly, getActiveGrantCaseIds, isConfidentialHidden, isPrivilegedForCase } from '../security/guards.js';
@@ -101,6 +101,21 @@ appealsRouter.get('/', requirePermission('appeals:view'), async (req: Request, r
     if (typeof req.query.status === 'string' && req.query.status && req.query.status !== 'all') {
       params.push(req.query.status);
       clauses.push(`a.status = $${params.length}`);
+    }
+    // Read isolation: appeals are visible to the originating court, the appellate court,
+    // the assigned appellate judge, and holders of an explicit grant on the original case.
+    if (!hasRegionWideReadAccess(req.user!)) {
+      params.push(req.user!.court_id);
+      const courtParam = `$${params.length}`;
+      params.push(req.user!.id);
+      const judgeParam = `$${params.length}`;
+      params.push(req.user!.id);
+      const grantParam = `$${params.length}`;
+      clauses.push(
+        `(a.originating_court_id = ${courtParam} OR a.appellate_court_id = ${courtParam} OR a.assigned_judge_id = ${judgeParam} OR EXISTS (
+           SELECT 1 FROM case_confidential_access g
+           WHERE g.case_id = a.original_case_id AND g.user_id = ${grantParam} AND g.revoked_at IS NULL))`
+      );
     }
     const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
     const resDb = await pool.query(`${APPEAL_SELECT} ${where} ORDER BY a.filed_date DESC LIMIT 200`, params);

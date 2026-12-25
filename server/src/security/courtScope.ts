@@ -24,6 +24,28 @@ export function isSameCourt(user: UserProfile, kase: CaseCourtContext): boolean 
   return Boolean(user.court_id) && String(kase.court_id) === String(user.court_id);
 }
 
+/**
+ * Region-wide read oversight. The Chief Justice governs the region, the System Administrator
+ * operates the platform (no judicial powers), and the Records Officer is the regional custodian
+ * of closed/archived files. Every other role is read-scoped to its own court, plus cases where
+ * it is the assigned judge or holds an explicit per-case authorization grant.
+ */
+export function hasRegionWideReadAccess(user: UserProfile): boolean {
+  return ['chief_justice', 'system_admin', 'records_officer'].includes(user.role);
+}
+
+export interface CaseReadContext extends CaseCourtContext {
+  id?: string;
+}
+
+export function canReadCaseRecord(user: UserProfile, kase: CaseReadContext, grantIds?: Set<string>): boolean {
+  if (hasRegionWideReadAccess(user)) return true;
+  if (isSameCourt(user, kase)) return true;
+  if (user.role === 'judge' && kase.assigned_judge_id && String(kase.assigned_judge_id) === user.id) return true;
+  if (grantIds && kase.id && grantIds.has(String(kase.id))) return true;
+  return false;
+}
+
 /** Region-wide authority for case mutations. */
 export function hasRegionWideCaseAuthority(user: UserProfile): boolean {
   return user.role === 'chief_justice';

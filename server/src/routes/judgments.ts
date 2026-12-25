@@ -2,7 +2,7 @@ import { Router, type Request, type Response, type NextFunction } from 'express'
 import { z } from 'zod';
 import { isJudicialOfficerRole } from '@rcms/shared';
 import { requireAuth, requirePermission, denyAndAudit } from '../middleware/auth.js';
-import { canMutateCase } from '../security/courtScope.js';
+import { canMutateCase, canReadCaseRecord, hasRegionWideReadAccess } from '../security/courtScope.js';
 import { getPool } from '../db/postgres.js';
 import { recordAuditEvent } from '../security/audit.js';
 import { getActiveGrantCaseIds, isConfidentialHidden, isPrivilegedForCase } from '../security/guards.js';
@@ -96,6 +96,21 @@ judgmentsRouter.get('/', requirePermission('judgments:view'), async (req: Reques
     if (typeof req.query.court_id === 'string' && req.query.court_id) {
       params.push(req.query.court_id);
       clauses.push(`j.court_id = $${params.length}`);
+    }
+    // Read isolation: judgments of the caller's court, judgments the caller recorded or
+    // presided over, and judgments on explicitly authorized cases.
+    if (!hasRegionWideReadAccess(req.user!)) {
+      params.push(req.user!.court_id);
+      const courtParam = `$${params.length}`;
+      params.push(req.user!.id);
+      const ownParam = `$${params.length}`;
+      params.push(req.user!.id);
+      const grantParam = `$${params.length}`;
+      clauses.push(
+        `(j.court_id = ${courtParam} OR j.recorded_by_id = ${ownParam} OR j.presiding_judge_id = ${ownParam} OR EXISTS (
+           SELECT 1 FROM case_confidential_access g
+           WHERE g.case_id = j.case_id AND g.user_id = ${grantParam} AND g.revoked_at IS NULL))`
+      );
     }
     if (typeof req.query.case_id === 'string' && req.query.case_id) {
       params.push(req.query.case_id);
@@ -531,6 +546,16 @@ judgmentsRouter.get('/:id/revisions', requirePermission('judgments:view'), async
     }
     const existing = existingRes.rows[0];
     const grants = await getActiveGrantCaseIds(req.user!.id);
+    if (!canReadCaseRecord(req.user!, { id: String(existing.case_id), court_id: String(existing.court_id), assigned_judge_id: (existing.case_assigned_judge_id as string | null) ?? null }, grants)) {
+      await denyAndAudit(req, res, {
+        action: 'JUDGMENT_HISTORY_DENIED',
+        entityType: 'judgment',
+        entityId: String(existing.id),
+        reason: 'This judgment belongs to another court. Case files are isolated to the owning court unless regional oversight authority applies.',
+        details: { caseCourt: existing.court_id, actorCourt: req.user!.court_id },
+      });
+      return;
+    }
     if (isConfidentialHidden(req.user!, ctxFromRow(existing), grants)) {
       await denyAndAudit(req, res, {
         action: 'JUDGMENT_HISTORY_DENIED',

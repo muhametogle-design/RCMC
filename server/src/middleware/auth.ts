@@ -32,6 +32,8 @@ export function authFromRow(row: Record<string, unknown>): UserProfile {
     last_login_at: row.last_login_at ? new Date(row.last_login_at as string).toISOString() : null,
     is_demo_data: Boolean(row.is_demo_data),
     created_at: row.created_at ? new Date(row.created_at as string).toISOString() : undefined,
+    mfa_enabled: Boolean(row.mfa_enabled),
+    mfa_enrolled_at: row.mfa_enrolled_at ? new Date(row.mfa_enrolled_at as string).toISOString() : null,
   };
 }
 
@@ -50,7 +52,7 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
     const tokenHash = computeSessionTokenHash(rawToken);
     const pool = getPool();
     const sessionRes = await pool.query(
-      `SELECT s.id AS session_id, s.user_id, s.expires_at, s.revoked_at,
+      `SELECT s.id AS session_id, s.user_id, s.expires_at, s.revoked_at, s.last_seen_at,
               u.*
        FROM user_sessions s JOIN users u ON u.id = s.user_id
        LEFT JOIN courts c ON c.id = u.court_id
@@ -64,6 +66,19 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
         .status(401)
         .json({ error: 'UNAUTHENTICATED', message: 'Session is invalid or expired. Please sign in again.' });
       return;
+    }
+    // Idle-session expiry: a stolen cookie dies after SESSION_IDLE_MINUTES of inactivity,
+    // independent of the absolute session TTL.
+    const lastSeen = row.last_seen_at ? new Date(row.last_seen_at).getTime() : new Date(row.expires_at).getTime();
+    const idleMs = config.sessionIdleMinutes * 60_000;
+    if (config.sessionIdleMinutes > 0 && Date.now() - lastSeen > idleMs) {
+      await pool.query('UPDATE user_sessions SET revoked_at = NOW() WHERE id = $1 AND revoked_at IS NULL', [row.session_id]);
+      res.status(401).json({ error: 'SESSION_IDLE_EXPIRED', message: 'Your session expired after a period of inactivity. Please sign in again.' });
+      return;
+    }
+    // Throttle the write: at most one last_seen_at update per minute per session.
+    if (Date.now() - lastSeen > 60_000) {
+      await pool.query('UPDATE user_sessions SET last_seen_at = NOW() WHERE id = $1', [row.session_id]).catch(() => undefined);
     }
     if (row.status === 'suspended') {
       res.status(403).json({ error: 'ACCOUNT_SUSPENDED', message: 'This account has been suspended by administration.' });

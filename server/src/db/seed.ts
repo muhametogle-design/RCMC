@@ -1,6 +1,7 @@
 import fs from 'node:fs';
+import { config } from '../config.js';
 import { ROLE_DEFINITIONS, type UserRole } from '@rcms/shared';
-import { getPool } from './postgres.js';
+import { getOwnerPool } from './postgres.js';
 import { hashPassword } from '../security/crypto.js';
 import { recordAuditEvent } from '../security/audit.js';
 import { storeSecureBuffer } from '../storage/documents.js';
@@ -29,7 +30,11 @@ function createDemoDocumentText(titleEn: string, caseNumber: string, bodyLines: 
 }
 
 export async function seedDemoDataIfEmpty(): Promise<{ seeded: boolean; reason: string }> {
-  const pool = getPool();
+  const pool = getOwnerPool();
+  if (!config.demoMode) {
+    // Production deployments never receive shared demo credentials.
+    return { seeded: false, reason: 'DEMO mode disabled (RCMS_ENABLE_DEMO_MODE != true).' };
+  }
 
   const existingUsers = await pool.query('SELECT COUNT(*)::int AS count FROM users');
   if (existingUsers.rows[0].count > 0) {
@@ -1150,4 +1155,20 @@ export async function seedDemoDataIfEmpty(): Promise<{ seeded: boolean; reason: 
   }
 
   return { seeded: true, reason: 'Seeded Sool Region DEMO DATA successfully.' };
+}
+
+/**
+ * Production guard: refuse to run with seeded DEMO accounts / shared demo credentials.
+ * Operators migrating an existing demo database must delete or re-provision those accounts
+ * before switching NODE_ENV to production (see docs/security-audit.md §6).
+ */
+export async function assertNoDemoDataInProduction(): Promise<void> {
+  if (config.env !== 'production') return;
+  const pool = getOwnerPool();
+  const demo = await pool.query(`SELECT COUNT(*)::int AS c FROM users WHERE is_demo_data = TRUE OR username LIKE '%.demo'`);
+  if (Number(demo.rows[0]?.c ?? 0) > 0) {
+    throw new Error(
+      `Refusing to start in production with ${demo.rows[0].c} DEMO account(s). Remove the demo seed and provision real accounts with unique credentials.`
+    );
+  }
 }

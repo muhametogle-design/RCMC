@@ -6,17 +6,19 @@ import { config } from '../config.js';
 import { computeSessionTokenHash, generateSessionToken, hashPassword, validatePasswordStrength, verifyPassword } from '../security/crypto.js';
 import { recordAuditEvent, getRequestIp, getUserAgent } from '../security/audit.js';
 import { authFromRow, requireAuth, USER_SELECT_SQL } from '../middleware/auth.js';
+import { decryptMfaSecret, encryptMfaSecret, generateTotpSecret, otpauthUrl, verifyTotp } from '../security/mfa.js';
 
 export const authRouter = Router();
 
 const loginSchema = z.object({
   username: z.string().min(1).max(120),
   password: z.string().min(1).max(200),
+  mfa_code: z.string().max(10).optional(),
 });
 
 const changePasswordSchema = z.object({
   currentPassword: z.string().min(1),
-  newPassword: z.string().min(10).max(200),
+  newPassword: z.string().min(12).max(200),
 });
 
 // In-memory per-IP throttle for login attempts (defense in depth; DB lockout is authoritative).
@@ -104,6 +106,22 @@ authRouter.post('/login', async (req: Request, res: Response, next: NextFunction
       return;
     }
 
+    // MFA (TOTP) enforcement. Enrolled accounts must present a valid 6-digit code.
+    if (user.mfa_enabled) {
+      const code = parsed.data.mfa_code;
+      if (!code) {
+        await fail('MFA code required', String(user.id), String(user.role));
+        res.status(401).json({ error: 'MFA_REQUIRED', message: 'This account requires a one-time authenticator code.', mfaRequired: true });
+        return;
+      }
+      const secret = user.mfa_secret_encrypted ? decryptMfaSecret(String(user.mfa_secret_encrypted)) : '';
+      if (!secret || !verifyTotp(secret, code)) {
+        await fail('Invalid MFA code', String(user.id), String(user.role));
+        res.status(401).json({ error: 'MFA_INVALID', message: 'The authenticator code is invalid or expired.', mfaRequired: true });
+        return;
+      }
+    }
+
     await pool.query(
       'UPDATE users SET failed_login_attempts = 0, locked_until = NULL, last_login_at = NOW() WHERE id = $1',
       [user.id]
@@ -122,7 +140,7 @@ authRouter.post('/login', async (req: Request, res: Response, next: NextFunction
       sameSite: 'lax',
       path: '/',
       maxAge: config.sessionTtlHours * 3600_000,
-      secure: config.env === 'production' && process.env.FORCE_SECURE_COOKIES === 'true',
+      secure: config.env === 'production',
     });
 
     const profile = authFromRow(user);
@@ -182,6 +200,63 @@ authRouter.get('/me', requireAuth, async (req: Request, res: Response) => {
   });
 });
 
+/** MFA readiness endpoints (TOTP enrollment for the signed-in user). */
+authRouter.get('/mfa/status', requireAuth, async (req: Request, res: Response) => {
+  res.json({ mfa: { enabled: Boolean(req.user!.mfa_enabled), enrolled_at: req.user!.mfa_enrolled_at ?? null } });
+});
+
+authRouter.post('/mfa/enroll', requireAuth, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const pool = getPool();
+    const secret = generateTotpSecret();
+    await pool.query('UPDATE users SET mfa_secret_encrypted = $1, mfa_enabled = FALSE WHERE id = $2', [encryptMfaSecret(secret), req.user!.id]);
+    await recordAuditEvent({
+      actorId: req.user!.id,
+      actorUsername: req.user!.username,
+      actorRole: req.user!.role,
+      action: 'MFA_ENROLL_STARTED',
+      entityType: 'user',
+      entityId: req.user!.id,
+      outcome: 'SUCCESS',
+      req,
+    });
+    res.status(201).json({ secret, otpauth_url: otpauthUrl(secret, req.user!.username), next: 'POST /api/v1/auth/mfa/activate with { code }' });
+  } catch (err) {
+    next(err);
+  }
+});
+
+authRouter.post('/mfa/activate', requireAuth, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const code = typeof req.body?.code === 'string' ? req.body.code : '';
+    const pool = getPool();
+    const row = await pool.query('SELECT mfa_secret_encrypted FROM users WHERE id = $1', [req.user!.id]);
+    const stored = row.rows[0]?.mfa_secret_encrypted as string | undefined;
+    if (!stored) {
+      res.status(400).json({ error: 'MFA_NOT_ENROLLED', message: 'Start enrollment with POST /api/v1/auth/mfa/enroll first.' });
+      return;
+    }
+    if (!verifyTotp(decryptMfaSecret(stored), code)) {
+      res.status(400).json({ error: 'MFA_INVALID', message: 'The authenticator code is invalid or expired.' });
+      return;
+    }
+    await pool.query('UPDATE users SET mfa_enabled = TRUE, mfa_enrolled_at = NOW() WHERE id = $1', [req.user!.id]);
+    await recordAuditEvent({
+      actorId: req.user!.id,
+      actorUsername: req.user!.username,
+      actorRole: req.user!.role,
+      action: 'MFA_ACTIVATED',
+      entityType: 'user',
+      entityId: req.user!.id,
+      outcome: 'SUCCESS',
+      req,
+    });
+    res.json({ mfa: { enabled: true } });
+  } catch (err) {
+    next(err);
+  }
+});
+
 authRouter.post('/change-password', requireAuth, async (req: Request, res: Response, next: NextFunction) => {
   try {
     const parsed = changePasswordSchema.safeParse(req.body);
@@ -189,7 +264,7 @@ authRouter.post('/change-password', requireAuth, async (req: Request, res: Respo
       res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Current and new password are required.' });
       return;
     }
-    const strength = validatePasswordStrength(parsed.data.newPassword);
+    const strength = validatePasswordStrength(parsed.data.newPassword, { username: req.user!.username, email: req.user!.email });
     if (!strength.valid) {
       res.status(400).json({ error: 'WEAK_PASSWORD', message: strength.reason });
       return;

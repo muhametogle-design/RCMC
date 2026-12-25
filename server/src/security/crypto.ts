@@ -26,12 +26,47 @@ export function verifyPassword(password: string, storedHash: string): boolean {
   return crypto.timingSafeEqual(derived, expected);
 }
 
-export function validatePasswordStrength(password: string): { valid: boolean; reason?: string } {
-  if (!password || password.length < 10) {
-    return { valid: false, reason: 'Password must be at least 10 characters long.' };
+const COMMON_PASSWORDS = new Set([
+  'password', 'password1', 'password123', 'passw0rd', 'admin123', 'administrator',
+  'welcome1', 'changeme', 'letmein123', 'qwerty123', 'demo1234', 'demo@rcms2026!',
+  'rcms2026!', 'court1234', 'somali123', '123456789012',
+]);
+
+export interface PasswordContext {
+  username?: string;
+  email?: string;
+}
+
+/**
+ * Password policy: 12+ characters, upper + lower + digit + symbol, not a known/common
+ * password, and not containing the username or email local part. Enforced on account
+ * creation, password reset and self-service password change.
+ */
+export function validatePasswordStrength(password: string, context: PasswordContext = {}): { valid: boolean; reason?: string } {
+  if (!password || password.length < 12) {
+    return { valid: false, reason: 'Password must be at least 12 characters long.' };
   }
-  if (!/[A-Za-z]/.test(password) || !/[0-9]/.test(password)) {
-    return { valid: false, reason: 'Password must contain both letters and numbers.' };
+  if (password.length > 200) {
+    return { valid: false, reason: 'Password must be at most 200 characters long.' };
+  }
+  if (!/[a-z]/.test(password) || !/[A-Z]/.test(password)) {
+    return { valid: false, reason: 'Password must contain both upper-case and lower-case letters.' };
+  }
+  if (!/[0-9]/.test(password) || !/[^A-Za-z0-9]/.test(password)) {
+    return { valid: false, reason: 'Password must contain at least one number and one symbol.' };
+  }
+  const lower = password.toLowerCase();
+  const normalised = lower.replace(/[^a-z0-9]/g, '');
+  if (COMMON_PASSWORDS.has(lower) || COMMON_PASSWORDS.has(normalised)) {
+    return { valid: false, reason: 'This password is too common and has been blocked.' };
+  }
+  const identifiers = [context.username, context.email?.split('@')[0]]
+    .filter((v): v is string => Boolean(v && v.length >= 3))
+    .map((v) => v.toLowerCase().replace(/[^a-z0-9]/g, ''));
+  for (const identifier of identifiers) {
+    if (normalised.includes(identifier)) {
+      return { valid: false, reason: 'Password must not contain your username or e-mail name.' };
+    }
   }
   return { valid: true };
 }

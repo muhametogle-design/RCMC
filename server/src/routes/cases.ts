@@ -8,6 +8,8 @@ import {
   canAssignInCourt,
   canCloseCase,
   canMutateCase,
+  canReadCaseRecord,
+  hasRegionWideReadAccess,
 } from '../security/courtScope.js';
 import { getPool } from '../db/postgres.js';
 import { recordAuditEvent } from '../security/audit.js';
@@ -90,6 +92,16 @@ async function loadVisibleCase(req: Request, res: Response, caseId: string) {
     });
     return null;
   }
+  if (!canReadCaseRecord(req.user!, row, grants)) {
+    await denyAndAudit(req, res, {
+      action: 'CASE_READ_DENIED',
+      entityType: 'case',
+      entityId: String(row.id),
+      reason: 'Case records are isolated to the court that owns them. Access requires an explicit case authorization, the assigned judge, or regional oversight authority.',
+      details: { caseNumber: row.case_number, actorCourt: req.user!.court_id, caseCourt: row.court_id, actorRole: req.user!.role },
+    });
+    return null;
+  }
   return { row, grants };
 }
 
@@ -119,6 +131,20 @@ casesRouter.get('/', requirePermission('cases:view'), async (req: Request, res: 
       params.push(value);
       clauses.push(clause.replace('$?', `$${params.length}`));
     };
+    // Court-level read isolation: own court, assigned cases and explicit grants only.
+    if (!hasRegionWideReadAccess(req.user!)) {
+      params.push(req.user!.court_id);
+      const courtParam = `$${params.length}`;
+      params.push(req.user!.id);
+      const judgeParam = `$${params.length}`;
+      params.push(req.user!.id);
+      const grantParam = `$${params.length}`;
+      clauses.push(
+        `(cs.court_id = ${courtParam} OR cs.assigned_judge_id = ${judgeParam} OR EXISTS (
+           SELECT 1 FROM case_confidential_access g
+           WHERE g.case_id = cs.id AND g.user_id = ${grantParam} AND g.revoked_at IS NULL))`
+      );
+    }
     if (typeof req.query.court_id === 'string' && req.query.court_id) add('cs.court_id = $?', req.query.court_id);
     if (typeof req.query.status === 'string' && req.query.status && req.query.status !== 'all') add('cs.status = $?', req.query.status);
     if (typeof req.query.case_type === 'string' && req.query.case_type && req.query.case_type !== 'all') add('cs.case_type = $?', req.query.case_type);

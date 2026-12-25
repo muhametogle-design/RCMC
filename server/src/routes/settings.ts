@@ -4,10 +4,10 @@ import { execFileSync } from 'node:child_process';
 import { Router, type Request, type Response, type NextFunction } from 'express';
 import { z } from 'zod';
 import { requireAuth, requirePermission } from '../middleware/auth.js';
-import { getPool } from '../db/postgres.js';
+import { getPool, getOwnerPool } from '../db/postgres.js';
 import { config, REPO_ROOT } from '../config.js';
 import { recordAuditEvent } from '../security/audit.js';
-import { sha256Hex } from '../security/crypto.js';
+import { applyRetention, captureSnapshot, serialiseEnvelope, writeEncryptedBackup } from '../services/backupService.js';
 import { getStorageMetrics } from '../storage/documents.js';
 
 export const settingsRouter = Router();
@@ -115,7 +115,6 @@ function findPgDumpBinary(): string | null {
   } catch {
     // ignore
   }
-  // Walk one level deeper (platform packages nest binaries under lib/)
   const walk = (dir: string, depth: number) => {
     if (depth > 4) return;
     let entries: fs.Dirent[] = [];
@@ -145,109 +144,69 @@ function findPgDumpBinary(): string | null {
   return null;
 }
 
-async function createStructuredSnapshot(): Promise<{ data: Record<string, unknown[]>; tables: string[] }> {
-  const pool = getPool();
-  const tables: Array<{ name: string; sql: string }> = [
-    { name: 'courts', sql: 'SELECT * FROM courts ORDER BY code' },
-    { name: 'users_safe', sql: 'SELECT id, username, email, full_name_so, full_name_en, role, court_id, confidential_clearance, status, last_login_at, is_demo_data, created_at, updated_at FROM users ORDER BY username' },
-    { name: 'cases', sql: 'SELECT * FROM cases ORDER BY case_number' },
-    { name: 'case_confidential_access', sql: 'SELECT * FROM case_confidential_access ORDER BY case_id, user_id' },
-    { name: 'case_documents', sql: 'SELECT id, case_id, archive_id, title_so, title_en, document_type, confidentiality_level, original_filename, stored_filename, mime_type, file_size_bytes, sha256_hash, uploaded_by_id, is_demo_data, created_at FROM case_documents ORDER BY created_at' },
-    { name: 'hearings', sql: 'SELECT * FROM hearings ORDER BY hearing_code' },
-    { name: 'judgments', sql: 'SELECT * FROM judgments ORDER BY judgment_number' },
-    { name: 'appeals', sql: 'SELECT * FROM appeals ORDER BY appeal_number' },
-    { name: 'supreme_court_referrals', sql: 'SELECT * FROM supreme_court_referrals ORDER BY referral_number' },
-    { name: 'digital_archives', sql: 'SELECT * FROM digital_archives ORDER BY archive_code' },
-    { name: 'system_settings', sql: 'SELECT * FROM system_settings ORDER BY key' },
-    { name: 'audit_logs', sql: 'SELECT * FROM audit_logs ORDER BY id' },
-  ];
-  const data: Record<string, unknown[]> = {};
-  for (const t of tables) {
-    const r = await pool.query(t.sql);
-    data[t.name] = r.rows.map((row: Record<string, unknown>) => {
-      const out: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(row)) {
-        out[k] = v instanceof Date ? v.toISOString() : typeof v === 'bigint' ? Number(v) : v;
-      }
-      return out;
-    });
-  }
-  return { data, tables: tables.map((t) => t.name) };
-}
-
+/**
+ * POST /settings/backups — create an ENCRYPTED backup (AES-256-GCM).
+ *
+ * Two formats are supported:
+ *   - pg_dump custom archive when a pg_dump binary is available (preferred in production)
+ *   - full logical snapshot (all tables, including credential hashes) otherwise
+ * Both are encrypted before they touch disk and are recorded with the SHA-256 of the
+ * ciphertext. Retention (RCMS_BACKUP_RETENTION_DAYS / RCMS_BACKUP_MAX_FILES) is applied
+ * after each successful backup.
+ */
 settingsRouter.post('/backups', requirePermission('backup:create'), async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const pool = getPool();
+    const pool = getOwnerPool();
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
     let filename = '';
     let backupType: 'pg_dump' | 'manual_snapshot' = 'manual_snapshot';
     let notes = '';
+    let plaintext: Buffer | null = null;
 
     const pgDump = findPgDumpBinary();
-    let dumped = false;
     if (pgDump) {
-      filename = `rcms-sool-${stamp}.dump`;
-      const outPath = path.join(config.storage.backupsDir, filename);
+      const tmpPath = path.join(config.storage.backupsDir, `rcms-sool-${stamp}.dump.tmp`);
       try {
-        if (config.databaseUrl) {
-          execFileSync(pgDump, ['--dbname', config.databaseUrl, '--file', outPath, '--format=custom'], { stdio: 'pipe', timeout: 60000 });
-        } else {
-          execFileSync(
-            pgDump,
-            [
-              '-h', '127.0.0.1',
-              '-p', String(config.embeddedPg.port),
-              '-U', config.embeddedPg.user,
-              '-d', config.embeddedPg.database,
-              '--file', outPath,
-              '--format=custom',
-            ],
-            { env: { ...process.env, PGPASSWORD: config.embeddedPg.password }, stdio: 'pipe', timeout: 60000 }
-          );
-        }
-        dumped = fs.existsSync(outPath) && fs.statSync(outPath).size > 0;
-        if (dumped) {
+        const args = config.databaseUrl
+          ? ['--dbname', config.databaseUrl, '--file', tmpPath, '--format=custom']
+          : ['-h', '127.0.0.1', '-p', String(config.embeddedPg.port), '-U', config.embeddedPg.user, '-d', config.embeddedPg.database, '--file', tmpPath, '--format=custom'];
+        execFileSync(pgDump, args, {
+          env: { ...process.env, PGPASSWORD: config.databaseUrl ? (process.env.PGPASSWORD ?? '') : config.embeddedPg.password },
+          stdio: 'pipe',
+          timeout: 60000,
+        });
+        if (fs.existsSync(tmpPath) && fs.statSync(tmpPath).size > 0) {
+          plaintext = fs.readFileSync(tmpPath);
           backupType = 'pg_dump';
-          notes = 'Native PostgreSQL pg_dump (custom format). Restore with pg_restore into an empty database.';
+          filename = `rcms-sool-${stamp}.dump.enc`;
+          notes = 'Native PostgreSQL pg_dump (custom format), AES-256-GCM encrypted. Restore: decrypt then pg_restore into an empty database.';
         }
       } catch {
-        dumped = false;
+        plaintext = null;
+      } finally {
         try {
-          if (fs.existsSync(outPath)) fs.unlinkSync(outPath);
+          if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
         } catch {
-          // ignore
+          // ignore temp cleanup failures
         }
       }
     }
 
-    if (!dumped) {
-      filename = `rcms-sool-${stamp}.snapshot.json`;
-      const snapshot = await createStructuredSnapshot();
-      const payload = {
-        metadata: {
-          system: 'RCMS — Regional Court Management System (Sool Region, Somalia)',
-          generated_at_eat: new Date().toISOString(),
-          format: 'structured_json_snapshot_v1',
-          note: 'DEMO backup generated by RCMS. Password hashes are excluded. Restore utility required for full rehydration; pg_dump is preferred in production.',
-          triggered_by: req.user!.username,
-          tables: snapshot.tables,
-        },
-        data: snapshot.data,
-      };
-      const buf = Buffer.from(JSON.stringify(payload, null, 2), 'utf8');
-      fs.writeFileSync(path.join(config.storage.backupsDir, filename), buf, { mode: 0o600 });
-      backupType = 'manual_snapshot';
-      notes = 'Structured PostgreSQL snapshot (JSON). Password hashes excluded by design.';
+    if (!plaintext) {
+      const envelope = await captureSnapshot(pool);
+      plaintext = serialiseEnvelope(envelope);
+      notes = 'Full logical PostgreSQL snapshot (all tables, credential hashes included), AES-256-GCM encrypted. Restore with the bundled restore drill/service.';
     }
 
-    const fullPath = path.join(config.storage.backupsDir, filename);
-    const buf = fs.readFileSync(fullPath);
-    const hash = sha256Hex(buf);
+    const written = writeEncryptedBackup(plaintext, stamp);
+    filename = written.filename;
+
     const inserted = await pool.query(
       `INSERT INTO backup_records (filename, file_size_bytes, sha256_hash, backup_type, status, triggered_by_id, notes)
        VALUES ($1,$2,$3,$4,'completed',$5,$6) RETURNING id`,
-      [filename, buf.length, hash, backupType, req.user!.id, notes]
+      [filename, written.bytes, written.sha256, backupType, req.user!.id, notes]
     );
+    const retention = applyRetention();
     const fetched = await pool.query(
       `SELECT b.*, u.full_name_en AS triggered_by_name FROM backup_records b JOIN users u ON u.id = b.triggered_by_id WHERE b.id = $1`,
       [inserted.rows[0].id]
@@ -261,10 +220,10 @@ settingsRouter.post('/backups', requirePermission('backup:create'), async (req: 
       entityType: 'backup',
       entityId: backup.id,
       outcome: 'SUCCESS',
-      details: { filename, backupType, sha256: hash, sizeBytes: buf.length },
+      details: { filename, backupType, encrypted: true, sha256: written.sha256, sizeBytes: written.bytes, retentionDeleted: retention.deleted.length },
       req,
     });
-    res.status(201).json({ backup, storage: getStorageMetrics() });
+    res.status(201).json({ backup, encryption: 'aes-256-gcm', retention, storage: getStorageMetrics() });
   } catch (err) {
     next(err);
   }

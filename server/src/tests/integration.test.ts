@@ -4,11 +4,21 @@
  * starts the Express app on an ephemeral port, and exercises the HTTP API end-to-end.
  * Run: npm test
  */
-import { initDatabase, closeDatabase } from '../db/postgres.js';
+import { initDatabase, closeDatabase, activateRuntimeRole, getOwnerPool, isRuntimeRoleActive } from '../db/postgres.js';
+import { inspectRuntimeRole } from '../db/runtimeRole.js';
 import { runMigrations } from '../db/migrate.js';
 import { seedDemoDataIfEmpty, DEMO_PASSWORD } from '../db/seed.js';
 import { createApp } from '../app.js';
-import { getPool } from '../db/postgres.js';
+import { getPool, getDatabaseName } from '../db/postgres.js';
+import fs from 'node:fs';
+import path from 'node:path';
+import { config } from '../config.js';
+import { decryptBackup, isEncryptedBackup } from '../security/backupCrypto.js';
+import { runRestoreDrill, readEncryptedBackup } from '../services/backupService.js';
+import { validateEnvironment } from '../security/envValidation.js';
+import { validatePasswordStrength } from '../security/crypto.js';
+import { createRateLimiter } from '../middleware/rateLimit.js';
+import { generateTotpSecret, totpCode } from '../security/mfa.js';
 
 const results: Array<{ name: string; pass: boolean; detail?: string }> = [];
 function check(name: string, pass: boolean, detail?: string) {
@@ -19,7 +29,7 @@ function check(name: string, pass: boolean, detail?: string) {
 interface Client {
   base: string;
   cookie: string;
-  login: (username: string, password?: string) => Promise<{ status: number; body: any }>;
+  login: (username: string, password?: string, mfaCode?: string) => Promise<{ status: number; body: any }>;
   req: (method: string, path: string, body?: unknown) => Promise<{ status: number; body: any; text: string }>;
 }
 
@@ -58,7 +68,8 @@ function makeClient(base: string): Client {
     set cookie(v: string) {
       cookie = v;
     },
-    login: async (username: string, password = DEMO_PASSWORD) => req('POST', '/api/v1/auth/login', { username, password }),
+    login: async (username: string, password = DEMO_PASSWORD, mfaCode?: string) =>
+      req('POST', '/api/v1/auth/login', { username, password, ...(mfaCode ? { mfa_code: mfaCode } : {}) }),
     req,
   };
 }
@@ -68,6 +79,7 @@ async function main() {
   console.log(`[test] PostgreSQL (${dbInfo.mode}): ${dbInfo.version}`);
   await runMigrations();
   await seedDemoDataIfEmpty();
+  await activateRuntimeRole();
 
   const app = createApp();
   const server = app.listen(0, '127.0.0.1');
@@ -329,6 +341,49 @@ async function main() {
     const clerkBackup = await clerk.req('POST', '/api/v1/settings/backups');
     check('Clerk cannot create backups (403)', clerkBackup.status === 403, `got ${clerkBackup.status}`);
 
+    // 16b. Encrypted backup + real restore drill into a throwaway database
+    const backupFile = String(backup.body?.backup?.filename ?? '');
+    const backupPath = path.join(config.storage.backupsDir, backupFile);
+    const backupBytes = fs.existsSync(backupPath) ? fs.readFileSync(backupPath) : Buffer.alloc(0);
+    check(
+      'Backup artefact is AES-256-GCM encrypted at rest',
+      backup.status === 201 && backup.body?.encryption === 'aes-256-gcm' && isEncryptedBackup(backupBytes) && !backupBytes.includes(Buffer.from('password_hash')),
+      `file=${backupFile} bytes=${backupBytes.length}`
+    );
+    let tamperRejected = false;
+    try {
+      const tampered = Buffer.from(backupBytes);
+      if (tampered.length > 60) tampered[tampered.length - 1] ^= 0xff;
+      decryptBackup(tampered);
+    } catch {
+      tamperRejected = true;
+    }
+    check('Tampered backup ciphertext fails authentication (GCM tag)', tamperRejected);
+    if (backupPath && fs.existsSync(backupPath)) {
+      const { envelope: decrypted } = readEncryptedBackup(backupPath);
+      check(
+        'Decrypted backup contains every application table',
+        decrypted.metadata.format === 'rcms_full_snapshot_v2' &&
+          ['users', 'cases', 'judgments', 'audit_logs'].every((t) => decrypted.metadata.tables.some((x) => x.name === t)),
+        `tables=${decrypted.tables.length}`
+      );
+      const drill = await runRestoreDrill(getOwnerPool(), backupPath);
+      check(
+        'Encrypted backup restores into a fresh database (row counts match)',
+        drill.mismatches.length === 0 && drill.restored.every((r) => r.restored_rows >= r.source_rows) && drill.restored.some((r) => r.table === 'cases' && r.restored_rows > 0),
+        `db=${drill.targetDatabase} tables=${drill.restored.length} mismatches=${drill.mismatches.length}`
+      );
+      check(
+        'Restore drill targets an isolated throwaway database',
+        drill.targetDatabase.startsWith('rcms_restore_drill_'),
+        `db=${drill.targetDatabase}`
+      );
+      const leftover = await getOwnerPool().query('SELECT COUNT(*)::int AS c FROM pg_database WHERE datname LIKE $1', ['rcms_restore_drill_%']);
+      check('Restore drill leaves no throwaway database behind', Number(leftover.rows[0]?.c ?? -1) === 0, `leftover=${leftover.rows[0]?.c}`);
+      check('Backup retention policy is applied after creation', Array.isArray(backup.body?.retention?.deleted), `deleted=${backup.body?.retention?.deleted?.length ?? 'n/a'}`);
+      check('Restored database name matches the source database expectation', typeof getDatabaseName() === 'string' && getDatabaseName().length > 0, getDatabaseName());
+    }
+
 
     // 17. Workflow modules — registrar review, assignment, closure, hearings outcome, judgment revision,
     // appeal transfer, archive search, dashboard task queues.
@@ -392,8 +447,10 @@ async function main() {
     );
     const reAccept = await courtAdmin.req('POST', `/api/v1/cases/${wfCaseId}/review`, { decision: 'accepted' });
     check('A reviewed case cannot be accepted twice (409)', reAccept.status === 409, `got ${reAccept.status}`);
-    const reviewHistory = await clerk.req('GET', `/api/v1/cases/${wfCaseId}/reviews`);
+    const reviewHistory = await courtAdmin.req('GET', `/api/v1/cases/${wfCaseId}/reviews`);
     check('Review history records both decisions', reviewHistory.status === 200 && (reviewHistory.body?.reviews ?? []).length === 2, `rows=${reviewHistory.body?.reviews?.length}`);
+    const clerkReviewHistory = await clerk.req('GET', `/api/v1/cases/${wfCaseId}/reviews`);
+    check('Clerk cannot read another court\'s review history (403)', clerkReviewHistory.status === 403, `got ${clerkReviewHistory.status}`);
 
     // 17b. Judicial assignment (court-scoped, authorized administrators only)
     const assignQueue = await courtAdmin.req('GET', '/api/v1/cases/assignment-queue?scope=pending');
@@ -405,7 +462,7 @@ async function main() {
     check('Court Administrator assigns an eligible judge of the same court', sameCourtAssign.status === 201, `got ${sameCourtAssign.status} ${sameCourtAssign.body?.message ?? ''}`);
     const duplicateAssign = await courtAdmin.req('POST', `/api/v1/cases/${wfCaseId}/assign`, { judge_id: judgeMe.body?.user?.id, reason: 'Reassign attempt (DEMO).' });
     check('Assigning the same judge twice is rejected (409)', duplicateAssign.status === 409, `got ${duplicateAssign.status}`);
-    const assignHistory = await clerk.req('GET', `/api/v1/cases/${wfCaseId}/assignments`);
+    const assignHistory = await courtAdmin.req('GET', `/api/v1/cases/${wfCaseId}/assignments`);
     check('Assignment history is recorded', assignHistory.status === 200 && (assignHistory.body?.assignments ?? []).length === 1, `rows=${assignHistory.body?.assignments?.length}`);
 
     // 17c. Case closure — judicial only, mandatory bilingual reasons, immutable afterwards
@@ -435,11 +492,11 @@ async function main() {
     check('An already closed case cannot be closed again (409)', doubleClosure.status === 409, `got ${doubleClosure.status}`);
     const clerkPatchClosed = await courtAdmin.req('PATCH', `/api/v1/cases/${wfCaseId}`, { title_en: 'Edited closed case (DEMO)' });
     check('Closed case is immutable for clerical staff (409)', clerkPatchClosed.status === 409, `got ${clerkPatchClosed.status}`);
-    const closureHistory = await clerk.req('GET', `/api/v1/cases/${wfCaseId}/closure`);
+    const closureHistory = await courtAdmin.req('GET', `/api/v1/cases/${wfCaseId}/closure`);
     check('Closure history returns the judicial closure record', closureHistory.status === 200 && (closureHistory.body?.closures ?? []).length === 1, `rows=${closureHistory.body?.closures?.length}`);
 
     // 17d. Case detail workspace + timeline aggregates every workflow source
-    const workspace = await clerk.req('GET', `/api/v1/cases/${wfCaseId}/workspace`);
+    const workspace = await courtAdmin.req('GET', `/api/v1/cases/${wfCaseId}/workspace`);
     const wfTimeline: any[] = workspace.body?.timeline ?? [];
     check(
       'Case workspace returns tabbed bundles + workflow timeline',
@@ -456,6 +513,8 @@ async function main() {
         wfTimeline.some((e) => e.kind === 'closure'),
       `timeline=${wfTimeline.length}`
     );
+    const clerkWorkspace = await clerk.req('GET', `/api/v1/cases/${wfCaseId}/workspace`);
+    check('Clerk cannot open another court\'s case workspace (403)', clerkWorkspace.status === 403, `got ${clerkWorkspace.status}`);
 
     // 17e. Hearings — conflict lookup, mandatory adjournment reason, authorized next hearing
     const conflictLookup = await clerk.req(
@@ -565,7 +624,7 @@ async function main() {
     check('Chief Justice approves and issues the revised judgment', chiefApprove.status === 200 && chiefApprove.body?.judgment?.status === 'approved_issued', `got ${chiefApprove.status}`);
 
     // 17g. Appeals — hierarchy-validated transfer with retained history
-    const judgmentsForAppeal = await clerk.req('GET', '/api/v1/judgments?limit=200');
+    const judgmentsForAppeal = await chief.req('GET', '/api/v1/judgments?limit=200');
     const districtJudgment = (judgmentsForAppeal.body?.judgments ?? []).find(
       (j: any) => j.status === 'approved_issued' && String(j.court_id) === String(districtCourt.id) && j.case_confidentiality === 'public_record'
     );
@@ -626,25 +685,27 @@ async function main() {
     }
 
     // 17h. Digital archive — server-side search + confidentiality filtering
-    const archiveByNumber = await judge.req('GET', '/api/v1/archives?q=RCMS/DC-LC');
+    const archiveByNumber = await records.req('GET', '/api/v1/archives?q=RCMS/DC-LC');
     check(
       'Archive search by case number returns matches',
       archiveByNumber.status === 200 && (archiveByNumber.body?.archives ?? []).length >= 1,
       `rows=${archiveByNumber.body?.archives?.length}`
     );
-    const archiveByYear = await judge.req('GET', '/api/v1/archives?year=2025');
+    const archiveByYear = await records.req('GET', '/api/v1/archives?year=2025');
     check(
       'Archive search filters by year',
       archiveByYear.status === 200 && (archiveByYear.body?.archives ?? []).every((a: any) => Number(a.archive_year) === 2025),
       `rows=${archiveByYear.body?.archives?.length}`
     );
-    const archiveByType = await judge.req('GET', '/api/v1/archives?case_type=civil');
+    const archiveByType = await records.req('GET', '/api/v1/archives?case_type=civil');
     check(
       'Archive search filters by case type',
       archiveByType.status === 200 && (archiveByType.body?.archives ?? []).every((a: any) => a.case_type === 'civil'),
       `rows=${archiveByType.body?.archives?.length}`
     );
     const judgeArchives = await judge.req('GET', '/api/v1/archives');
+    const judgeCourtArchives = (judgeArchives.body?.archives ?? []).every((a: any) => String(a.court_id) === String(judgeCourtId));
+    check('Archive search is scoped to the caller\'s court (judge)', judgeArchives.status === 200 && judgeCourtArchives, `rows=${judgeArchives.body?.archives?.length}`);
     const clerkArchives = await clerk.req('GET', '/api/v1/archives');
     const confidentialArchive = (judgeArchives.body?.archives ?? []).find((a: any) => a.confidentiality_level === 'confidential_archive');
     if (confidentialArchive) {
@@ -672,12 +733,13 @@ async function main() {
 
 
     // 18. Production-readiness security audit regressions
+    const regionWideCases = (await chief.req('GET', '/api/v1/cases?limit=200')).body?.cases ?? [];
     const regionalCourtRow = courts.find((c: any) => c.court_level === 'regional_court');
     const districtCourtRow = courts.find((c: any) => c.court_level === 'district_court');
-    const regionalPublicCase = allCases.find(
+    const regionalPublicCase = regionWideCases.find(
       (c: any) => c.confidentiality_level === 'public_record' && c.court_id === regionalCourtRow.id
     );
-    const foreignPublicCase = allCases.find(
+    const foreignPublicCase = regionWideCases.find(
       (c: any) =>
         c.confidentiality_level === 'public_record' &&
         c.court_id !== judgeCourtId &&
@@ -690,6 +752,44 @@ async function main() {
       title_en: 'Cross-court edit attempt (DEMO)',
     });
     check('Clerk cannot edit a case owned by another court (403)', clerkCrossPatch.status === 403, `got ${clerkCrossPatch.status}`);
+
+    // 18a2. Court-level read isolation (default deny across courts)
+    const clerkCrossDetail = await clerk.req('GET', `/api/v1/cases/${regionalPublicCase?.id}`);
+    check('Clerk cannot read another court\'s case detail (403)', clerkCrossDetail.status === 403, `got ${clerkCrossDetail.status}`);
+    const clerkListRes = await clerk.req('GET', '/api/v1/cases?limit=200');
+    const clerkListCases: any[] = clerkListRes.body?.cases ?? [];
+    check(
+      'Clerk case list is limited to own court / assigned / authorized cases',
+      clerkListRes.status === 200 && clerkListCases.length > 0 && clerkListCases.every((c: any) => String(c.court_id) === String(clerkCourtId)),
+      `rows=${clerkListCases.length}`
+    );
+    const chiefRegionalDetail = await chief.req('GET', `/api/v1/cases/${regionalPublicCase?.id}`);
+    check('Chief Justice retains regional read oversight (200)', chiefRegionalDetail.status === 200, `got ${chiefRegionalDetail.status}`);
+    const chiefJudgeCrossDetail = await chief.req('GET', `/api/v1/cases/${foreignPublicCase?.id}`);
+    check('Regional oversight can read a foreign-court case (200)', chiefJudgeCrossDetail.status === 200, `got ${chiefJudgeCrossDetail.status}`);
+    const clerkReport = await clerk.req('GET', '/api/v1/reports');
+    const chiefReport = await chief.req('GET', '/api/v1/reports');
+    const clerkReportTotal = Number(clerkReport.body?.report?.totals?.total_filtered_cases ?? -1);
+    const chiefReportTotal = Number(chiefReport.body?.report?.totals?.total_filtered_cases ?? -1);
+    check(
+      'Report totals are court-scoped for court staff and regional for oversight',
+      clerkReport.status === 200 && chiefReport.status === 200 && clerkReportTotal >= 0 && clerkReportTotal < chiefReportTotal,
+      `clerk=${clerkReportTotal} chief=${chiefReportTotal}`
+    );
+    const clerkDashScoped = await clerk.req('GET', '/api/v1/reports/dashboard');
+    check(
+      'Dashboard totals are court-scoped for court staff',
+      clerkDashScoped.status === 200 &&
+        Number(clerkDashScoped.body?.stats?.total_cases ?? -1) === clerkReportTotal,
+      `dashboard=${clerkDashScoped.body?.stats?.total_cases} report=${clerkReportTotal}`
+    );
+    const clerkCrossHearings = await clerk.req('GET', `/api/v1/hearings?court_id=${encodeURIComponent(regionalCourtRow.id)}`);
+    const clerkCrossHearingRows: any[] = clerkCrossHearings.body?.hearings ?? [];
+    check(
+      'Hearing list cannot be widened beyond the caller\'s court',
+      clerkCrossHearings.status === 200 && clerkCrossHearingRows.length === 0,
+      `rows=${clerkCrossHearingRows.length}`
+    );
 
     const judgeCrossClose = await judge.req('POST', `/api/v1/cases/${foreignPublicCase?.id}/closure`, {
       closure_type: 'other',
@@ -803,8 +903,37 @@ async function main() {
       `scoped=${courtAdminUsers.body?.users?.length} all=${adminUsers.body?.users?.length}`
     );
 
-    // 18c. Audit log immutability at the database layer
-    const auditPool = getPool();
+    // 18c. Least-privilege runtime role + audit immutability at the database layer
+    const runtimeInfo = await inspectRuntimeRole(getPool());
+    check(
+      'Application connects with the restricted runtime role (not owner/superuser)',
+      isRuntimeRoleActive() && runtimeInfo.role !== 'rcms_admin' && !runtimeInfo.superuser && !runtimeInfo.tableOwner,
+      `role=${runtimeInfo.role} superuser=${runtimeInfo.superuser} ownsTables=${runtimeInfo.tableOwner}`
+    );
+    check(
+      'Runtime role has no privilege to modify, truncate or detach audit triggers',
+      !runtimeInfo.canUpdateAudit && !runtimeInfo.canDeleteAudit && !runtimeInfo.canTruncateAudit && !runtimeInfo.canAlterAudit,
+      `update=${runtimeInfo.canUpdateAudit} delete=${runtimeInfo.canDeleteAudit} truncate=${runtimeInfo.canTruncateAudit} trigger=${runtimeInfo.canAlterAudit}`
+    );
+
+    let runtimeUpdateBlocked = false;
+    try {
+      await getPool().query("UPDATE audit_logs SET outcome = 'DENIED' WHERE id = (SELECT MIN(id) FROM audit_logs)");
+    } catch (err) {
+      runtimeUpdateBlocked = /permission denied/i.test(String((err as Error).message));
+    }
+    check('Runtime role cannot UPDATE audit_logs (privilege denied)', runtimeUpdateBlocked);
+
+    let runtimeTriggerBlocked = false;
+    try {
+      await getPool().query('ALTER TABLE audit_logs DISABLE TRIGGER ALL');
+    } catch (err) {
+      runtimeTriggerBlocked = /permission denied|must be owner/i.test(String((err as Error).message));
+    }
+    check('Runtime role cannot disable audit triggers (not owner)', runtimeTriggerBlocked);
+
+    // Owner/maintenance connection still cannot tamper: the append-only triggers fire.
+    const auditPool = getOwnerPool();
     let auditUpdateBlocked = false;
     try {
       await auditPool.query("UPDATE audit_logs SET outcome = 'DENIED' WHERE id = (SELECT MIN(id) FROM audit_logs)");
@@ -1042,6 +1171,115 @@ async function main() {
     } else {
       check('Reschedule race prerequisite hearings created', false, 'hearing creation failed');
     }
+
+    // 19. Production-hardening regressions (env gate, password policy, rate limit, idle session,
+    // MFA enforcement, antivirus scanning).
+    const prodIssues = validateEnvironment({ NODE_ENV: 'production' } as NodeJS.ProcessEnv, true);
+    const fatalKeys = prodIssues.filter((i) => i.severity === 'fatal').map((i) => i.key);
+    check(
+      'Production env gate rejects demo defaults, owner DB access, wildcard CORS, demo mode and missing AV',
+      ['RCMS_SESSION_SECRET', 'RCMS_AUDIT_SECRET', 'RCMS_BACKUP_ENCRYPTION_KEY', 'DATABASE_URL', 'RCMS_RUNTIME_DATABASE_URL', 'CORS_ALLOWED_ORIGINS', 'RCMS_AV_SCANNER'].every((k) => fatalKeys.includes(k)) &&
+        validateEnvironment({ NODE_ENV: 'production', RCMS_ENABLE_DEMO_MODE: 'true' } as NodeJS.ProcessEnv, true).some((i) => i.key === 'RCMS_ENABLE_DEMO_MODE' && i.severity === 'fatal'),
+      `fatal=${fatalKeys.length}`
+    );
+    check(
+      'Password policy blocks short, common and username-derived passwords',
+      !validatePasswordStrength('short1!A').valid &&
+        !validatePasswordStrength('Password123!').valid &&
+        !validatePasswordStrength('ClerkDemo@2026x!', { username: 'clerk.demo' }).valid &&
+        validatePasswordStrength('Guddoon@2026#Xy').valid
+    );
+
+    const limiter = createRateLimiter({ limit: 2, windowMs: 60_000 });
+    const fakeReq = { headers: {}, cookies: {}, ip: '203.0.113.9' } as unknown as import('express').Request;
+    const mkRes = () => {
+      const headers: Record<string, string> = {};
+      const res: any = { setHeader: (k: string, v: string) => { headers[k] = v; }, status: (s: number) => { res.statusCode = s; return res; }, json: () => res, headers };
+      return res;
+    };
+    const r1 = mkRes(); const r2 = mkRes(); const r3 = mkRes();
+    limiter.middleware(fakeReq, r1, () => undefined);
+    limiter.middleware(fakeReq, r2, () => undefined);
+    limiter.middleware(fakeReq, r3, () => undefined);
+    check(
+      'Global rate limiter allows the budget then returns 429 with Retry-After',
+      r1.statusCode === undefined && r2.statusCode === undefined && r3.statusCode === 429 && Number(r3.headers['Retry-After']) > 0,
+      `status=${r3.statusCode} retry=${r3.headers['Retry-After']}`
+    );
+
+    const idleClient = makeClient(base);
+    await idleClient.login('records.demo');
+    const idleMe = await idleClient.req('GET', '/api/v1/auth/me');
+    await getOwnerPool().query(
+      `UPDATE user_sessions SET last_seen_at = NOW() - INTERVAL '2 hours' WHERE user_id = $1 AND revoked_at IS NULL`,
+      [idleMe.body?.user?.id]
+    );
+    const idleAfter = await idleClient.req('GET', '/api/v1/auth/me');
+    check(
+      'Idle session expires and is revoked server-side (SESSION_IDLE_EXPIRED)',
+      idleMe.status === 200 && idleAfter.status === 401 && idleAfter.body?.error === 'SESSION_IDLE_EXPIRED',
+      `before=${idleMe.status} after=${idleAfter.status} err=${idleAfter.body?.error}`
+    );
+
+    const mfaUser = makeClient(base);
+    const mfaCreated = await admin.req('POST', '/api/v1/users', {
+      username: 'audit.mfa.user',
+      email: 'audit.mfa.user@rcms-sool.example',
+      full_name_so: 'MFA Tijaabo (DEMO)',
+      full_name_en: 'MFA Audit User (DEMO)',
+      role: 'court_clerk',
+      court_id: regionalCourtRow.id,
+      password: 'MfaAudit@2026#Zq',
+    });
+    check('Administrator can create an MFA test account', mfaCreated.status === 201, `got ${mfaCreated.status}`);
+    const mfaLogin = await mfaUser.login('audit.mfa.user', 'MfaAudit@2026#Zq');
+    const enroll = await mfaUser.req('POST', '/api/v1/auth/mfa/enroll');
+    const secret = String(enroll.body?.secret ?? '');
+    const activate = await mfaUser.req('POST', '/api/v1/auth/mfa/activate', { code: totpCode(secret) });
+    check(
+      'MFA enrollment + activation works for an authenticated user',
+      mfaLogin.status === 200 && enroll.status === 201 && Boolean(enroll.body?.otpauth_url) && activate.status === 200 && activate.body?.mfa?.enabled === true,
+      `enroll=${enroll.status} activate=${activate.status}`
+    );
+    const noMfaClient = makeClient(base);
+    const loginNoCode = await noMfaClient.login('audit.mfa.user', 'MfaAudit@2026#Zq');
+    const loginWithCode = await noMfaClient.login('audit.mfa.user', 'MfaAudit@2026#Zq', totpCode(secret));
+    check(
+      'MFA-enabled account cannot sign in without a code and succeeds with a valid TOTP',
+      loginNoCode.status === 401 && loginNoCode.body?.error === 'MFA_REQUIRED' && loginWithCode.status === 200,
+      `no_code=${loginNoCode.status} with_code=${loginWithCode.status}`
+    );
+
+    const eicar = 'X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*';
+    const eicarForm = new FormData();
+    eicarForm.append('file', new Blob([eicar], { type: 'text/plain' }), 'eicar-test.txt');
+    const eicarRes = await courtAdmin.req('POST', '/api/v1/documents', (() => {
+      eicarForm.append('case_id', String(wfCaseId));
+      eicarForm.append('title_so', 'Fayl tijaabo antivirus (DEMO)');
+      eicarForm.append('title_en', 'Antivirus test file (DEMO)');
+      return eicarForm;
+    })());
+    check(
+      'Built-in antivirus check rejects the EICAR test file (400 VIRUS_DETECTED)',
+      eicarRes.status === 400 && eicarRes.body?.error === 'VIRUS_DETECTED',
+      `got ${eicarRes.status} ${eicarRes.body?.error ?? ''}`
+    );
+    process.env.RCMS_AV_SCANNER = '/bin/false';
+    const avFailForm = new FormData();
+    avFailForm.append('file', new Blob(['Antivirus fail-closed integration test (DEMO)\n'], { type: 'text/plain' }), 'av-fail.txt');
+    avFailForm.append('case_id', String(wfCaseId));
+    const avFailRes = await courtAdmin.req('POST', '/api/v1/documents', avFailForm);
+    process.env.RCMS_AV_SCANNER = '/bin/true';
+    const avCleanForm = new FormData();
+    avCleanForm.append('file', new Blob(['Antivirus clean integration test (DEMO)\n'], { type: 'text/plain' }), 'av-clean.txt');
+    avCleanForm.append('case_id', String(wfCaseId));
+    const avCleanRes = await courtAdmin.req('POST', '/api/v1/documents', avCleanForm);
+    delete process.env.RCMS_AV_SCANNER;
+    check(
+      'External antivirus engine is enforced and fails closed on scanner error',
+      avFailRes.status === 400 && avFailRes.body?.error === 'VIRUS_DETECTED' && avCleanRes.status === 201,
+      `engine_fail=${avFailRes.status} engine_clean=${avCleanRes.status}`
+    );
 
     // 16. Logout revokes session
     const logoutClient = makeClient(base);

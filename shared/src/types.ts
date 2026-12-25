@@ -110,6 +110,8 @@ export interface UserProfile {
   last_login_at: string | null;
   is_demo_data: boolean;
   created_at?: string;
+  mfa_enabled?: boolean;
+  mfa_enrolled_at?: string | null;
 }
 
 export interface CaseConfidentialAccess {

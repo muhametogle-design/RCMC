@@ -1,7 +1,7 @@
 import { Router, type Request, type Response, type NextFunction } from 'express';
 import { z } from 'zod';
 import { requireAuth, requirePermission, denyAndAudit } from '../middleware/auth.js';
-import { canMutateCase } from '../security/courtScope.js';
+import { canMutateCase, hasRegionWideReadAccess } from '../security/courtScope.js';
 import { getPool } from '../db/postgres.js';
 import { recordAuditEvent } from '../security/audit.js';
 import { dateOnly, getActiveGrantCaseIds, isConfidentialHidden, isPrivilegedForCase, timeOnly } from '../security/guards.js';
@@ -261,6 +261,21 @@ hearingsRouter.get('/', requirePermission('hearings:view'), async (req: Request,
     if (typeof req.query.court_id === 'string' && req.query.court_id) {
       params.push(req.query.court_id);
       clauses.push(`h.court_id = $${params.length}`);
+    }
+    // Read isolation: hearings are visible only for cases in the caller's court, cases
+    // assigned to the caller, or explicitly authorized cases.
+    if (!hasRegionWideReadAccess(req.user!)) {
+      params.push(req.user!.court_id);
+      const courtParam = `$${params.length}`;
+      params.push(req.user!.id);
+      const judgeParam = `$${params.length}`;
+      params.push(req.user!.id);
+      const grantParam = `$${params.length}`;
+      clauses.push(
+        `(h.court_id = ${courtParam} OR cs.assigned_judge_id = ${judgeParam} OR EXISTS (
+           SELECT 1 FROM case_confidential_access g
+           WHERE g.case_id = h.case_id AND g.user_id = ${grantParam} AND g.revoked_at IS NULL))`
+      );
     }
     if (typeof req.query.case_id === 'string' && req.query.case_id) {
       params.push(req.query.case_id);

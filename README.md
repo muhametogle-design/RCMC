@@ -16,7 +16,7 @@ Requirements: Node.js 22+, npm. (No system PostgreSQL needed — an embedded Pos
 npm install
 npm run build     # shared → client → server
 npm start         # unified production server on http://0.0.0.0:3000
-npm test          # automated RBAC/security/workflow/audit integration suite (112 checks)
+npm test          # automated RBAC/security/workflow/audit integration suite (143 checks)
 ```
 
 Open the printed URL, sign in with a DEMO account (below). First boot creates the UTF-8 PostgreSQL cluster in `data/pgdata`, applies migrations, and seeds Sool Region DEMO DATA.
@@ -99,14 +99,30 @@ Cross-cutting: bilingual SOM/ENG UI (Somali default), audited denials, session r
 
 ## 5. Security limitations (honest list)
 
-- Demo secrets are code defaults when env vars are unset — **must** be rotated via `.env`/secret manager in production; demo accounts/password must never exist in production (seed is dev-only convenience).
-- Sessions ride on `SameSite=Lax` cookies; set `FORCE_SECURE_COOKIES=true` behind HTTPS. No MFA yet.
-- Passwords use `crypto.scrypt` (sound), but production should use Argon2id + HSM/KMS pepper.
-- Login throttle is in-memory per instance (DB lockout is authoritative); audit appends are serialized by a database advisory lock, so multiple instances keep a linear chain.
-- Audit tables are append-only via database triggers, but the application connects as the schema owner: production must use a least-privilege runtime role and an external/WORM audit export for true tamper resistance.
-- CORS is same-origin by default; additional trusted origins must be listed in `CORS_ALLOWED_ORIGINS`.
-- Backup fallback snapshots exclude password hashes and need the future restore utility; the embedded PG package ships no `pg_dump` in this environment.
-- This is an evaluation build: no penetration test, no DPIA, no legal sign-off has been performed. Do not load real records until §7 of `docs/architecture.md` is completed.
+Production-readiness work on branch `arena/9601a3ea-rcmc` added court-level read isolation, a
+least-privilege PostgreSQL runtime role, encrypted backups with a real restore drill, a production
+environment gate, password policy/MFA readiness, global rate limiting, idle sessions and antivirus
+scanning. Evidence and exact scope: [`docs/security-audit.md`](docs/security-audit.md) §5.
+
+Remaining limitations:
+
+- **Browser E2E is authored but unexecuted here.** Playwright covers all four court levels
+  (`e2e/court-levels.spec.ts`); the sandbox cannot download Chromium. Run `npm run test:e2e` on a
+  runner with browsers installed.
+- **Rate limiting is per process.** Multi-instance deployments need a shared limiter store.
+- **Audit WORM export is not implemented.** Runtime privileges block tampering, but durable
+  tamper-evidence still needs external/object-lock export of the hash chain.
+- **Backup scheduling/off-host copies are operational.** Encryption, retention and restore are
+  tested; cron and off-host replication live in `docs/disaster-recovery.md`.
+- **MFA is readiness, not a full programme.** TOTP enroll/activate/enforcement exist; recovery
+  codes, role-based enforcement and SSO/OIDC do not.
+- **No password reset or breach-list check.** Password policy is 12+ chars with upper/lower/digit/
+  symbol, common-password and username checks.
+- **DEMO accounts must never reach production.** Seeding is disabled unless
+  `RCMS_ENABLE_DEMO_MODE=true`; production startup aborts if DEMO accounts exist.
+- Passwords use `crypto.scrypt` (sound); production should use Argon2id + HSM/KMS pepper.
+- This is an evaluation build: no penetration test, no DPIA, no legal sign-off. Do not load real
+  records until §7 of `docs/architecture.md` is completed.
 
 ## 6. Instructions for testing the application
 
@@ -114,16 +130,29 @@ Cross-cutting: bilingual SOM/ENG UI (Somali default), audited denials, session r
 ```bash
 npm test
 ```
-Boots real PostgreSQL + API and runs 112 checks: health, login/lockout, session revocation, clerk denied sealed case (403 + list exclusion) vs judge access, admin/clerk judgment denial, judge record→revise→approve, courtroom/judge conflict (409) + conflict lookup, appeal hierarchy (400), Supreme Court creation denial (403), chief-only referrals, document upload/SHA-256/download + confidential-download denial, registrar review accept/return (+ mandatory reason, duplicate-accept 409, review history), judicial assignment (court-scope 400, duplicate 409, history), case closure (judicial-only 403, bilingual reason 400, duplicate 409, closed-case immutability 409), case workspace timeline aggregation, hearing attendance/adjournment rules + authorized next hearing, judgment revision history + approval scoping, appeal transfer hierarchy + history, archive search filters + confidential filtering, dashboard task queues, reports, settings/backup authorization, audit-chain verification, logout revocation.
+Boots real PostgreSQL + API and runs 143 checks: health, login/lockout, session revocation, clerk denied sealed case (403 + list exclusion) vs judge access, admin/clerk judgment denial, judge record→revise→approve, courtroom/judge conflict (409) + conflict lookup, appeal hierarchy (400), Supreme Court creation denial (403), chief-only referrals, document upload/SHA-256/download + confidential-download denial, registrar review accept/return (+ mandatory reason, duplicate-accept 409, review history), judicial assignment (court-scope 400, duplicate 409, history), case closure (judicial-only 403, bilingual reason 400, duplicate 409, closed-case immutability 409), case workspace timeline aggregation, hearing attendance/adjournment rules + authorized next hearing, judgment revision history + approval scoping, appeal transfer hierarchy + history, archive search filters + confidential filtering, dashboard task queues, reports, settings/backup authorization, audit-chain verification, logout revocation.
 
-Security-audit regressions (section 18): cross-court mutation isolation, user-administration privilege
-escalation, database-level audit immutability (UPDATE/DELETE/TRUNCATE blocked), concurrent case
+Security-audit regressions (section 18): cross-court mutation **and read** isolation, user-administration
+privilege escalation, database-level audit immutability, least-privilege runtime role, concurrent case
 numbering, concurrent hearing double-booking and reschedules, CSRF `Sec-Fetch-Site`, CORS origin
 reflection, malformed-JSON handling, upload content spoofing, executable rejection, duplicate case-number
-backstop, archive court/confidential scope and migration idempotency. Full findings and remaining
-production blockers: [`docs/security-audit.md`](docs/security-audit.md).
+backstop, archive court/confidential scope and migration idempotency.
 
-Frontend checks: `npx tsc -p client/tsconfig.json --noEmit` and `npm run build -w client` are clean; every button/form on the new pages calls an endpoint exercised by the suite above (no client-side-only actions). Browser automation is not available in this sandbox, so UI behaviour was verified by type-check/build + the API contract rather than pixel-level automation.
+Production-hardening regressions (section 19): encrypted backup + tamper detection + **real restore drill
+into a throwaway database**, retention, production env gate, password policy, global rate limiting,
+idle-session expiry, MFA enrollment/enforcement and antivirus fail-closed scanning.
+
+Disaster recovery: [`docs/disaster-recovery.md`](docs/disaster-recovery.md). Migration recovery:
+[`docs/migration-recovery.md`](docs/migration-recovery.md). Full findings and remaining production
+limitations: [`docs/security-audit.md`](docs/security-audit.md).
+
+Frontend checks: `npx tsc -p client/tsconfig.json --noEmit` and `npm run build -w client` are clean; every button/form on the new pages calls an endpoint exercised by the suite above (no client-side-only actions).
+
+Browser E2E: `npx playwright install chromium && npm run test:e2e` against a running server
+(`npm start`, or set `E2E_BASE_URL`). The specs cover District, Regional, Court of Appeal and
+Supreme Court levels plus Chief Justice oversight. They are type-checked (`npx tsc -p
+e2e/tsconfig.json --noEmit`) but **could not run in this sandbox** because browser binaries cannot
+be downloaded — that limitation is stated in the audit document rather than hidden.
 
 **Manual smoke script:**
 1. Sign in as `clerk.demo` → Cases: sealed case `RCMS/RC/2026/0202` is absent; Dashboard shows hidden-count notice.

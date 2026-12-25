@@ -7,6 +7,7 @@ import helmet from 'helmet';
 import multer from 'multer';
 import { config } from './config.js';
 import { csrfGuard } from './middleware/auth.js';
+import { globalRateLimiter } from './middleware/rateLimit.js';
 import { getPool } from './db/postgres.js';
 import { authRouter } from './routes/auth.js';
 import { courtsRouter } from './routes/courts.js';
@@ -24,7 +25,8 @@ import { settingsRouter } from './routes/settings.js';
 export function createApp(): express.Express {
   const app = express();
   app.disable('x-powered-by');
-  app.set('trust proxy', 1);
+  // Configurable proxy trust: never trust arbitrary X-Forwarded-For in production.
+  app.set('trust proxy', config.trustProxy);
 
   app.use(
     helmet({
@@ -67,6 +69,8 @@ export function createApp(): express.Express {
   app.use(express.urlencoded({ extended: false, limit: '512kb' }));
   app.use(cookieParser());
   app.use(csrfGuard);
+  // Global API rate limit (all API routes; health checks are exempt).
+  app.use('/api/v1', (req, res, next) => (req.path === '/health' ? next() : globalRateLimiter.middleware(req, res, next)));
 
   const api = express.Router();
 

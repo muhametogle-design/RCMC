@@ -78,7 +78,7 @@ usersRouter.post('/', requirePermission('users:create'), async (req: Request, re
       return;
     }
     const d = parsed.data;
-    const strength = validatePasswordStrength(d.password);
+    const strength = validatePasswordStrength(d.password, { username: d.username, email: d.email });
     if (!strength.valid) {
       res.status(400).json({ error: 'WEAK_PASSWORD', message: strength.reason });
       return;

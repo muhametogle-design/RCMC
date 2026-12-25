@@ -13,6 +13,8 @@ import {
   verifyStoredDocumentHash,
 } from '../storage/documents.js';
 import { canMutateCase } from '../security/courtScope.js';
+import { canReadCaseRecord, hasRegionWideReadAccess } from '../security/courtScope.js';
+import { scanUpload } from '../security/antivirus.js';
 import { fetchCaseAccessContext, getActiveGrantCaseIds, isPrivilegedForCase, archiveLevelToConfidentiality, isoDate } from '../security/guards.js';
 import { config } from '../config.js';
 
@@ -55,6 +57,16 @@ async function assertDocumentAccess(req: Request, res: Response, docRow: Record<
       res.status(404).json({ error: 'NOT_FOUND', message: 'Linked case not found.' });
       return false;
     }
+    if (!canReadCaseRecord(user, ctx, grants)) {
+      await denyAndAudit(req, res, {
+        action: 'DOCUMENT_ACCESS_DENIED',
+        entityType: 'case_document',
+        entityId: String(docRow.id),
+        reason: 'This document belongs to another court. Case files are isolated to the owning court unless regional oversight authority or an explicit case authorization applies.',
+        details: { caseId: ctx.id, caseCourt: ctx.court_id, actorCourt: user.court_id },
+      });
+      return false;
+    }
     level = ctx.confidentiality_level;
     if (level !== 'public_record' && !isPrivilegedForCase(user, { ...ctx, id: ctx.id }, grants)) {
       await denyAndAudit(req, res, {
@@ -77,6 +89,16 @@ async function assertDocumentAccess(req: Request, res: Response, docRow: Record<
       return false;
     }
     const a = arc.rows[0];
+    if (!hasRegionWideReadAccess(user) && String(a.court_id) !== user.court_id) {
+      await denyAndAudit(req, res, {
+        action: 'DOCUMENT_ACCESS_DENIED',
+        entityType: 'case_document',
+        entityId: String(docRow.id),
+        reason: 'This archival document belongs to another court archive.',
+        details: { archiveId: String(a.id), archiveCourt: a.court_id, actorCourt: user.court_id },
+      });
+      return false;
+    }
     level = archiveLevelToConfidentiality(String(a.confidentiality_level));
     const privileged =
       user.role === 'chief_justice' ||
@@ -181,6 +203,10 @@ documentsRouter.post('/', requirePermission('documents:upload'), upload.single('
         res.status(404).json({ error: 'NOT_FOUND', message: 'Archive not found.' });
         return;
       }
+      if (!hasRegionWideReadAccess(req.user!) && String(arc.rows[0].court_id) !== req.user!.court_id) {
+        res.status(403).json({ error: 'FORBIDDEN', message: 'You may only upload scans into archives of your own court.' });
+        return;
+      }
       confidentiality = archiveLevelToConfidentiality(String(arc.rows[0].confidentiality_level));
       if (confidentiality !== 'public_record' && req.user!.role !== 'chief_justice' && req.user!.role !== 'records_officer' && String(arc.rows[0].archived_by_id) !== req.user!.id) {
         await denyAndAudit(req, res, {
@@ -191,6 +217,28 @@ documentsRouter.post('/', requirePermission('documents:upload'), upload.single('
         });
         return;
       }
+    }
+
+    const scan = await scanUpload(file.buffer, file.originalname);
+    if (!scan.clean) {
+      await recordAuditEvent({
+        actorId: req.user!.id,
+        actorUsername: req.user!.username,
+        actorRole: req.user!.role,
+        action: 'DOCUMENT_UPLOAD_REJECTED',
+        entityType: 'document_upload',
+        entityId: null,
+        outcome: 'DENIED',
+        details: { filename: file.originalname.slice(0, 200), scanner: scan.scanner, signature: scan.signature, reason: scan.detail },
+        req,
+      }).catch(() => undefined);
+      res.status(400).json({
+        error: 'VIRUS_DETECTED',
+        message: 'The uploaded file failed the antivirus scan and was rejected.',
+        scanner: scan.scanner,
+        signature: scan.signature,
+      });
+      return;
     }
 
     const stored = storeSecureBuffer(file.originalname, file.buffer);

@@ -1,4 +1,5 @@
-import { getPool } from './postgres.js';
+import type pg from 'pg';
+import { getOwnerPool } from './postgres.js';
 
 /**
  * 003 — security hardening (additive, idempotent).
@@ -11,8 +12,8 @@ import { getPool } from './postgres.js';
  *    fast under load (correctness of the check itself is enforced by the scheduler's advisory
  *    lock transaction).
  */
-export async function runSecurityMigrations(): Promise<void> {
-  const pool = getPool();
+export async function runSecurityMigrations(target?: pg.Pool): Promise<void> {
+  const pool = target ?? getOwnerPool();
   const client = await pool.connect();
   try {
     await client.query('BEGIN');

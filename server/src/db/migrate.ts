@@ -1,9 +1,11 @@
-import { getPool } from './postgres.js';
+import type pg from 'pg';
+import { getOwnerPool } from './postgres.js';
 import { runWorkflowMigrations } from './migrate-workflow.js';
 import { runSecurityMigrations } from './migrate-security.js';
+import { runHardeningMigrations } from './migrate-hardening.js';
 
-export async function runMigrations(): Promise<void> {
-  const pool = getPool();
+export async function runMigrations(target?: pg.Pool): Promise<void> {
+  const pool = target ?? getOwnerPool();
 
   await pool.query(`
     CREATE EXTENSION IF NOT EXISTS pgcrypto;
@@ -288,8 +290,11 @@ export async function runMigrations(): Promise<void> {
 
   // 002 — additive workflow modules (registrar review, assignment, closure, appeals
   // transfer, judgment revisions, timeline). Existing tables and data are untouched.
-  await runWorkflowMigrations();
+  await runWorkflowMigrations(pool);
 
   // 003 — additive security hardening (append-only audit log, scheduler index).
-  await runSecurityMigrations();
+  await runSecurityMigrations(pool);
+
+  // 004 — session idle tracking + MFA readiness.
+  await runHardeningMigrations(pool);
 }
