@@ -2,13 +2,16 @@ import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   Archive,
+  ArrowRight,
   CalendarClock,
+  ClipboardList,
   FileText,
   FolderCheck,
   Gavel,
   LayoutDashboard,
   Scale,
   ShieldAlert,
+  ShieldCheck,
 } from 'lucide-react';
 import { Bar, BarChart, CartesianGrid, Cell, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import type { DashboardSummary } from '@rcms/shared';
@@ -115,30 +118,8 @@ export default function DashboardPage() {
           <p className="text-xs text-slate-500">
             {t('activeScopeNotice')}{' '}
             <span className="font-semibold text-navy-900">
-              {pick(user.full_name_so, user.full_name_en)} — {pick(
-                user.role === 'chief_justice'
-                  ? 'Guddoomiyaha Maxkamadda'
-                  : user.role === 'system_admin'
-                    ? 'Maamulaha Nidaamka'
-                    : user.role === 'judge'
-                      ? 'Garsooraha'
-                      : user.role === 'court_admin'
-                        ? 'Maamulaha Maxkamadda'
-                        : user.role === 'court_clerk'
-                          ? 'Xaafiiska Diiwaanka'
-                          : 'Sarkaalka Kaydka',
-                user.role === 'chief_justice'
-                  ? 'Chief Justice / Court President'
-                  : user.role === 'system_admin'
-                    ? 'System Administrator'
-                    : user.role === 'judge'
-                      ? 'Judge'
-                      : user.role === 'court_admin'
-                        ? 'Court Administrator'
-                        : user.role === 'court_clerk'
-                          ? 'Court Clerk / Registrar'
-                          : 'Records Officer'
-              )}
+              {pick(user.full_name_so, user.full_name_en)} —{' '}
+              {data.role_label_so ? pick(data.role_label_so, data.role_label_en) : user.role}
             </span>
             {user.court_name_so && (
               <>
@@ -167,6 +148,63 @@ export default function DashboardPage() {
             <div className="h-1 bg-gradient-to-r from-navy-900 via-gold-500 to-navy-900" />
           </Card>
         ))}
+      </div>
+
+      {/* Role-specific action queues */}
+      {data.tasks.length > 0 && (
+        <Card className="mt-6 p-5">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <h2 className="flex items-center gap-2 font-display text-base font-bold text-navy-900">
+              <ClipboardList className="h-5 w-5 text-navy-700" /> {t('myTasks')}
+            </h2>
+            <DemoTag lang={lang} />
+          </div>
+          <ul className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">
+            {data.tasks.map((task) => (
+              <li key={task.key}>
+                <Link
+                  to={task.link}
+                  className={`flex h-full items-center justify-between gap-3 rounded-xl border px-4 py-3 transition hover:shadow-sm ${
+                    task.severity === 'attention'
+                      ? 'border-amber-200 bg-amber-50 hover:border-amber-300'
+                      : 'border-slate-200 bg-white hover:border-navy-300'
+                  }`}
+                >
+                  <span>
+                    <span className="block text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                      {pick(task.label_so, task.label_en)}
+                    </span>
+                    <span className="mt-1 block font-display text-2xl font-bold leading-none text-navy-900">{task.count}</span>
+                  </span>
+                  <ArrowRight className="h-4 w-4 shrink-0 text-navy-700" />
+                </Link>
+              </li>
+            ))}
+          </ul>
+        </Card>
+      )}
+
+      {/* Workflow module shortcuts */}
+      <div className="mt-4 flex flex-wrap gap-2">
+        {user && ['court_clerk', 'court_admin', 'chief_justice'].includes(user.role) && (
+          <Link to="/review" className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-navy-900 hover:border-navy-300">
+            <ShieldCheck className="h-4 w-4 text-sky-700" /> {t('navRegistrarReview')}
+          </Link>
+        )}
+        {user && ['court_admin', 'chief_justice'].includes(user.role) && (
+          <Link to="/assignments" className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-navy-900 hover:border-navy-300">
+            <LayoutDashboard className="h-4 w-4 text-indigo-700" /> {t('navAssignments')}
+          </Link>
+        )}
+        <Link to="/hearings" className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-navy-900 hover:border-navy-300">
+          <CalendarClock className="h-4 w-4 text-navy-700" /> {t('navHearings')}
+        </Link>
+        <Link to="/judgments" className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-navy-900 hover:border-navy-300">
+          <Gavel className="h-4 w-4 text-gold-600" /> {t('navJudgments')}
+        </Link>
+        <Link to="/appeals" className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-navy-900 hover:border-navy-300">
+          <Scale className="h-4 w-4 text-violet-700" /> {t('navAppeals')}
+        </Link>
       </div>
 
       {/* Charts */}

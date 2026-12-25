@@ -202,6 +202,11 @@ export interface Hearing {
   status: HearingStatus;
   procedural_minutes: string | null;
   recorded_by_id: string | null;
+  scheduled_end_time?: string;
+  attendance?: HearingAttendanceEntry[] | null;
+  outcome_notes?: string | null;
+  adjournment_reason?: string | null;
+  next_hearing_id?: string | null;
   is_demo_data: boolean;
   created_at: string;
   updated_at: string;
@@ -321,6 +326,10 @@ export interface DigitalArchive {
   notes_en: string;
   is_demo_data: boolean;
   documents_count?: number;
+  /** Linked case metadata used by the archive search / viewer (redacted when restricted). */
+  case_type?: CaseType | null;
+  claimant_demo?: string | null;
+  respondent_demo?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -364,6 +373,10 @@ export interface DashboardSummary {
   recent_judgments: Judgment[];
   pending_appeals: Appeal[];
   recent_audit: AuditLogEntry[];
+  /** Role-specific action queues (counts only — never confidential case details). */
+  tasks: DashboardTask[];
+  role_label_so?: string;
+  role_label_en?: string;
 }
 
 export interface SystemSettingItem {
@@ -387,4 +400,169 @@ export interface BackupRecord {
   triggered_by_name?: string;
   notes: string | null;
   created_at: string;
+}
+
+/* ------------------------------------------------------------------ *
+ * Interactive workflow modules (registrar review → assignment →
+ * hearings → judgments → appeals → closure → archive) — additive.
+ * ------------------------------------------------------------------ */
+
+export type CaseReviewDecision = 'accepted' | 'returned_for_correction';
+
+export interface CaseReview {
+  id: string;
+  case_id: string;
+  decision: CaseReviewDecision;
+  reason: string;
+  notes: string | null;
+  decided_by_id: string;
+  decided_by_name_so?: string;
+  decided_by_name_en?: string;
+  decided_by_role?: UserRole;
+  decided_at: string;
+  resulting_status: CaseStatus;
+  is_demo_data: boolean;
+}
+
+export type CaseAssignmentType = 'initial_assignment' | 'reassignment';
+
+export interface CaseAssignment {
+  id: string;
+  case_id: string;
+  judge_id: string;
+  judge_name_so?: string;
+  judge_name_en?: string;
+  assigned_by_id: string;
+  assigned_by_name_so?: string;
+  assigned_by_name_en?: string;
+  assignment_type: CaseAssignmentType;
+  reason: string | null;
+  assigned_at: string;
+  ended_at: string | null;
+  is_demo_data: boolean;
+}
+
+export interface CaseReviewQueueItem {
+  case: CourtCase;
+  latest_review: CaseReview | null;
+  review_count: number;
+  submitted_by_name_so?: string | null;
+  submitted_by_name_en?: string | null;
+  submitted_by_role?: UserRole | null;
+  documents_count: number;
+}
+
+export interface AssignmentQueueItem {
+  case: CourtCase;
+  accepted_at: string | null;
+  assignment_count: number;
+}
+
+export type CaseClosureType =
+  | 'final_judgment'
+  | 'settlement'
+  | 'withdrawal'
+  | 'transfer_out'
+  | 'other';
+
+export interface CaseClosure {
+  id: string;
+  case_id: string;
+  closure_type: CaseClosureType;
+  reason_so: string;
+  reason_en: string;
+  closed_by_id: string;
+  closed_by_name_so?: string;
+  closed_by_name_en?: string;
+  closed_at: string;
+  is_demo_data: boolean;
+}
+
+export interface AppealTransfer {
+  id: string;
+  appeal_id: string;
+  from_court_id: string;
+  from_court_name_so?: string;
+  from_court_name_en?: string;
+  to_court_id: string;
+  to_court_name_so?: string;
+  to_court_name_en?: string;
+  transferred_by_id: string;
+  transferred_by_name_so?: string;
+  transferred_by_name_en?: string;
+  reason: string;
+  transferred_at: string;
+  is_demo_data: boolean;
+}
+
+export interface JudgmentRevision {
+  id: string;
+  judgment_id: string;
+  revision_number: number;
+  revised_by_id: string;
+  revised_by_name_so?: string;
+  revised_by_name_en?: string;
+  previous_status: JudgmentStatus;
+  new_status: JudgmentStatus;
+  notes: string;
+  revised_at: string;
+  is_demo_data: boolean;
+}
+
+export type CaseTimelineKind =
+  | 'registration'
+  | 'review'
+  | 'assignment'
+  | 'document'
+  | 'hearing'
+  | 'hearing_outcome'
+  | 'judgment'
+  | 'judgment_revision'
+  | 'judgment_approval'
+  | 'appeal'
+  | 'appeal_transfer'
+  | 'closure'
+  | 'archive'
+  | 'workflow';
+
+export interface CaseTimelineEvent {
+  id: string;
+  kind: CaseTimelineKind;
+  occurred_at: string;
+  title_so: string;
+  title_en: string;
+  actor_name_so?: string | null;
+  actor_name_en?: string | null;
+  actor_role?: UserRole | string | null;
+  details: Record<string, unknown>;
+  link_module?: string;
+  confidential?: boolean;
+}
+
+export interface HearingAttendanceEntry {
+  role: string;
+  name: string;
+  present: boolean;
+}
+
+export interface DashboardTask {
+  key: string;
+  label_so: string;
+  label_en: string;
+  count: number;
+  link: string;
+  severity: 'normal' | 'attention';
+}
+
+export interface CaseDetailBundle {
+  case: CourtCase;
+  documents: CaseDocument[];
+  confidentialAccess: CaseConfidentialAccess[];
+  hearings: Hearing[];
+  judgments: Judgment[];
+  appeals: Appeal[];
+  reviews: CaseReview[];
+  assignments: CaseAssignment[];
+  closure: CaseClosure | null;
+  timeline: CaseTimelineEvent[];
 }

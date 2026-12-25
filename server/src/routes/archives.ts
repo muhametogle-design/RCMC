@@ -13,10 +13,14 @@ const ARCHIVE_SELECT = `
   SELECT a.*,
     c.name_so AS court_name_so, c.name_en AS court_name_en,
     u.full_name_en AS archived_by_name,
-    (SELECT COUNT(*) FROM case_documents d WHERE d.archive_id = a.id) AS documents_count
+    (SELECT COUNT(*) FROM case_documents d WHERE d.archive_id = a.id) AS documents_count,
+    cs2.case_type AS case_type,
+    cs2.plaintiff_or_claimant_demo AS claimant_demo,
+    cs2.defendant_or_respondent_demo AS respondent_demo
   FROM digital_archives a
   JOIN courts c ON c.id = a.court_id
   JOIN users u ON u.id = a.archived_by_id
+  LEFT JOIN cases cs2 ON cs2.id = a.original_case_id
 `;
 
 function mapArchive(row: Record<string, unknown>, privileged: boolean) {
@@ -47,6 +51,9 @@ function mapArchive(row: Record<string, unknown>, privileged: boolean) {
     notes_en: restricted ? '[Restricted]' : String(row.notes_en),
     is_demo_data: Boolean(row.is_demo_data),
     documents_count: row.documents_count !== undefined && row.documents_count !== null ? Number(row.documents_count) : undefined,
+    case_type: (row.case_type as string | null) ?? null,
+    claimant_demo: restricted ? null : ((row.claimant_demo as string | null) ?? null),
+    respondent_demo: restricted ? null : ((row.respondent_demo as string | null) ?? null),
     created_at: row.created_at ? new Date(row.created_at as string).toISOString() : '',
     updated_at: row.updated_at ? new Date(row.updated_at as string).toISOString() : '',
   };
@@ -73,7 +80,28 @@ archivesRouter.get('/', requirePermission('archives:view'), async (req: Request,
   try {
     const pool = getPool();
     const grants = await getActiveGrantCaseIds(req.user!.id);
-    const resDb = await pool.query(`${ARCHIVE_SELECT} ORDER BY a.archive_year DESC, a.archive_code DESC LIMIT 500`);
+    // Server-side archive search: case number, party, court, year and case type.
+    // Confidential archives are still removed/redacted by the loop below.
+    const params: unknown[] = [];
+    const clauses: string[] = [];
+    const add = (clause: string, value: unknown) => {
+      params.push(value);
+      clauses.push(clause.replace('$?', `$${params.length}`));
+    };
+    if (typeof req.query.q === 'string' && req.query.q.trim()) {
+      params.push(`%${req.query.q.trim()}%`);
+      const p = `$${params.length}`;
+      clauses.push(`(a.archive_code ILIKE ${p} OR a.original_case_number ILIKE ${p} OR a.title_so ILIKE ${p} OR a.title_en ILIKE ${p}
+        OR cs2.case_number ILIKE ${p} OR cs2.plaintiff_or_claimant_demo ILIKE ${p} OR cs2.defendant_or_respondent_demo ILIKE ${p})`);
+    }
+    if (typeof req.query.court_id === 'string' && req.query.court_id) add('a.court_id = $?', req.query.court_id);
+    if (typeof req.query.year === 'string' && /^\d{4}$/.test(req.query.year)) add('a.archive_year = $?', Number(req.query.year));
+    if (typeof req.query.case_type === 'string' && req.query.case_type && req.query.case_type !== 'all') add('cs2.case_type = $?', req.query.case_type);
+    if (typeof req.query.confidentiality === 'string' && req.query.confidentiality && req.query.confidentiality !== 'all') {
+      add('a.confidentiality_level = $?', req.query.confidentiality);
+    }
+    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+    const resDb = await pool.query(`${ARCHIVE_SELECT} ${where} ORDER BY a.archive_year DESC, a.archive_code DESC LIMIT 500`, params);
     const archives: ReturnType<typeof mapArchive>[] = [];
     for (const row of resDb.rows) {
       const level = archiveLevelToConfidentiality(String(row.confidentiality_level));

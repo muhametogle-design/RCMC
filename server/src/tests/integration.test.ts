@@ -186,6 +186,7 @@ async function main() {
     };
     const h1 = await judge.req('POST', '/api/v1/hearings', hearingBody);
     check('Judge schedules a hearing', h1.status === 201, `got ${h1.status} ${h1.body?.message ?? ''}`);
+    const firstHearingId: string | undefined = h1.body?.hearing?.id;
     const h2 = await judge.req('POST', '/api/v1/hearings', hearingBody);
     check('Courtroom double-booking is rejected (409)', h2.status === 409, `got ${h2.status}`);
 
@@ -311,6 +312,347 @@ async function main() {
     );
     const clerkBackup = await clerk.req('POST', '/api/v1/settings/backups');
     check('Clerk cannot create backups (403)', clerkBackup.status === 403, `got ${clerkBackup.status}`);
+
+
+    // 17. Workflow modules — registrar review, assignment, closure, hearings outcome, judgment revision,
+    // appeal transfer, archive search, dashboard task queues.
+    const wfRegionalCourt = courts.find((c: any) => c.court_level === 'regional_court');
+    const wfAppealCourt = courts.find((c: any) => c.court_level === 'court_of_appeal');
+    const districtCourt = courts.find((c: any) => c.court_level === 'district_court');
+    const courtAdmin = makeClient(base);
+    await courtAdmin.login('courtadmin.demo');
+    const records = makeClient(base);
+    await records.login('records.demo');
+    const appealJudge = makeClient(base);
+    const appealJudgeLogin = await appealJudge.login('judge.appeal.demo');
+    await appealJudgeLogin;
+    const appealJudgeId = appealJudgeLogin.body?.user?.id;
+
+    // 17a. Registrar review of a newly submitted registration
+    const wfCaseRes = await clerk.req('POST', '/api/v1/cases', {
+      title_so: 'Kiis Tijaabo Hawl-ku-socodka (DEMO)',
+      title_en: 'Workflow Test Case (DEMO)',
+      case_type: 'civil',
+      court_id: wfRegionalCourt.id,
+      plaintiff_or_claimant_demo: 'Dacweeye Tijaabo (DEMO)',
+      defendant_or_respondent_demo: 'Jawaabe Tijaabo (DEMO)',
+      confidentiality_level: 'public_record',
+      filing_date: '2026-12-21',
+      summary_so: 'Kiis tijaabo ah oo loogu talagalay hubinta hawsha diiwaangelinta (DEMO).',
+      summary_en: 'Demonstration case used to verify the registrar review workflow (DEMO).',
+    });
+    const wfCaseId: string | undefined = wfCaseRes.body?.case?.id;
+    check(
+      'Clerk registers a submitted case awaiting review',
+      wfCaseRes.status === 201 && wfCaseRes.body?.case?.status === 'registered',
+      `got ${wfCaseRes.status} status=${wfCaseRes.body?.case?.status}`
+    );
+
+    const reviewQueue = await clerk.req('GET', '/api/v1/cases/review-queue');
+    const queued = (reviewQueue.body?.items ?? []).some((i: any) => i.case?.id === wfCaseId);
+    check('Registrar review queue lists the submitted case', reviewQueue.status === 200 && queued, `items=${reviewQueue.body?.items?.length ?? 0}`);
+    const recordsReviewQueue = await records.req('GET', '/api/v1/cases/review-queue');
+    check('Records officer is DENIED the registrar review queue (403)', recordsReviewQueue.status === 403, `got ${recordsReviewQueue.status}`);
+
+    const shortReturn = await clerk.req('POST', `/api/v1/cases/${wfCaseId}/review`, {
+      decision: 'returned_for_correction',
+      reason: 'too short',
+    });
+    check('Return-for-correction with a short reason is rejected (400)', shortReturn.status === 400, `got ${shortReturn.status}`);
+    const properReturn = await clerk.req('POST', `/api/v1/cases/${wfCaseId}/review`, {
+      decision: 'returned_for_correction',
+      reason: 'The filing fee receipt is missing from the submitted documents (DEMO).',
+    });
+    check(
+      'Clerk returns the case for correction with a written reason',
+      properReturn.status === 201 && properReturn.body?.review?.decision === 'returned_for_correction' && properReturn.body?.case?.status === 'registered',
+      `got ${properReturn.status}`
+    );
+    const acceptRes = await clerk.req('POST', `/api/v1/cases/${wfCaseId}/review`, { decision: 'accepted', reason: 'Registration verified (DEMO).' });
+    check(
+      'Clerk accepts the case and it becomes active',
+      acceptRes.status === 201 && acceptRes.body?.case?.status === 'active',
+      `got ${acceptRes.status} status=${acceptRes.body?.case?.status}`
+    );
+    const reAccept = await clerk.req('POST', `/api/v1/cases/${wfCaseId}/review`, { decision: 'accepted' });
+    check('A reviewed case cannot be accepted twice (409)', reAccept.status === 409, `got ${reAccept.status}`);
+    const reviewHistory = await clerk.req('GET', `/api/v1/cases/${wfCaseId}/reviews`);
+    check('Review history records both decisions', reviewHistory.status === 200 && (reviewHistory.body?.reviews ?? []).length === 2, `rows=${reviewHistory.body?.reviews?.length}`);
+
+    // 17b. Judicial assignment (court-scoped, authorized administrators only)
+    const assignQueue = await courtAdmin.req('GET', '/api/v1/cases/assignment-queue?scope=pending');
+    const assignable = (assignQueue.body?.items ?? []).some((i: any) => (i.case ?? i).id === wfCaseId);
+    check('Assignment queue lists the accepted case awaiting a judge', assignQueue.status === 200 && assignable, `items=${assignQueue.body?.items?.length ?? 0}`);
+    const wrongCourtAssign = await courtAdmin.req('POST', `/api/v1/cases/${wfCaseId}/assign`, { judge_id: appealJudgeId });
+    check('Assigning a judge from another court is rejected (400)', wrongCourtAssign.status === 400, `got ${wrongCourtAssign.status} ${wrongCourtAssign.body?.error ?? ''}`);
+    const sameCourtAssign = await courtAdmin.req('POST', `/api/v1/cases/${wfCaseId}/assign`, { judge_id: judgeMe.body?.user?.id });
+    check('Court Administrator assigns an eligible judge of the same court', sameCourtAssign.status === 201, `got ${sameCourtAssign.status} ${sameCourtAssign.body?.message ?? ''}`);
+    const duplicateAssign = await courtAdmin.req('POST', `/api/v1/cases/${wfCaseId}/assign`, { judge_id: judgeMe.body?.user?.id, reason: 'Reassign attempt (DEMO).' });
+    check('Assigning the same judge twice is rejected (409)', duplicateAssign.status === 409, `got ${duplicateAssign.status}`);
+    const assignHistory = await clerk.req('GET', `/api/v1/cases/${wfCaseId}/assignments`);
+    check('Assignment history is recorded', assignHistory.status === 200 && (assignHistory.body?.assignments ?? []).length === 1, `rows=${assignHistory.body?.assignments?.length}`);
+
+    // 17c. Case closure — judicial only, mandatory bilingual reasons, immutable afterwards
+    const adminClosure = await courtAdmin.req('POST', `/api/v1/cases/${wfCaseId}/closure`, {
+      closure_type: 'final_judgment',
+      reason_so: 'Maamuluhu ma xidhi karo kiis garsoor (DEMO).',
+      reason_en: 'Court administrator cannot close a case (DEMO).',
+    });
+    check('Court Administrator cannot close a case (403)', adminClosure.status === 403, `got ${adminClosure.status}`);
+    const shortClosure = await judge.req('POST', `/api/v1/cases/${wfCaseId}/closure`, {
+      closure_type: 'final_judgment',
+      reason_so: 'gaaban',
+      reason_en: 'short',
+    });
+    check('Closure with short bilingual reasons is rejected (400)', shortClosure.status === 400, `got ${shortClosure.status}`);
+    const closureRes = await judge.req('POST', `/api/v1/cases/${wfCaseId}/closure`, {
+      closure_type: 'final_judgment',
+      reason_so: 'Go\'aankii kama dambaysta ahaa waa la soo saaray, kiiskuna wuu dhammaaday (DEMO).',
+      reason_en: 'The final judgment has been issued and the case is concluded (DEMO).',
+    });
+    check('Judge closes the case with bilingual reasons', closureRes.status === 201 && closureRes.body?.case?.status === 'closed', `got ${closureRes.status}`);
+    const doubleClosure = await judge.req('POST', `/api/v1/cases/${wfCaseId}/closure`, {
+      closure_type: 'other',
+      reason_so: 'Xidhitaan labaad oo aan la ogolayn (DEMO).',
+      reason_en: 'Second closure attempt that must be rejected (DEMO).',
+    });
+    check('An already closed case cannot be closed again (409)', doubleClosure.status === 409, `got ${doubleClosure.status}`);
+    const clerkPatchClosed = await clerk.req('PATCH', `/api/v1/cases/${wfCaseId}`, { title_en: 'Edited closed case (DEMO)' });
+    check('Closed case is immutable for clerical staff (409)', clerkPatchClosed.status === 409, `got ${clerkPatchClosed.status}`);
+    const closureHistory = await clerk.req('GET', `/api/v1/cases/${wfCaseId}/closure`);
+    check('Closure history returns the judicial closure record', closureHistory.status === 200 && (closureHistory.body?.closures ?? []).length === 1, `rows=${closureHistory.body?.closures?.length}`);
+
+    // 17d. Case detail workspace + timeline aggregates every workflow source
+    const workspace = await clerk.req('GET', `/api/v1/cases/${wfCaseId}/workspace`);
+    const wfTimeline: any[] = workspace.body?.timeline ?? [];
+    check(
+      'Case workspace returns tabbed bundles + workflow timeline',
+      workspace.status === 200 &&
+        Array.isArray(workspace.body?.documents) &&
+        Array.isArray(workspace.body?.hearings) &&
+        Array.isArray(workspace.body?.judgments) &&
+        Array.isArray(workspace.body?.appeals) &&
+        (workspace.body?.reviews ?? []).length === 2 &&
+        (workspace.body?.assignments ?? []).length === 1 &&
+        (workspace.body?.closures ?? []).length === 1 &&
+        wfTimeline.some((e) => e.kind === 'review') &&
+        wfTimeline.some((e) => e.kind === 'assignment') &&
+        wfTimeline.some((e) => e.kind === 'closure'),
+      `timeline=${wfTimeline.length}`
+    );
+
+    // 17e. Hearings — conflict lookup, mandatory adjournment reason, authorized next hearing
+    const conflictLookup = await clerk.req(
+      'GET',
+      `/api/v1/hearings/conflicts?court_id=${encodeURIComponent(h1.body?.hearing?.court_id ?? '')}&courtroom=${encodeURIComponent('Qolka TEST-INT')}&presiding_judge_id=${judgeMe.body?.user?.id}&scheduled_date=2027-01-15&scheduled_time=09:00&duration_minutes=60`
+    );
+    check(
+      'Conflict lookup reports courtroom + judge collisions',
+      conflictLookup.status === 200 && conflictLookup.body?.hasCourtroomConflict === true && (conflictLookup.body?.conflicts?.judge ?? []).length >= 1,
+      `courtroom=${conflictLookup.body?.conflicts?.courtroom?.length} judge=${conflictLookup.body?.conflicts?.judge?.length}`
+    );
+    const noReasonAdjourn = await judge.req('POST', `/api/v1/hearings/${firstHearingId}/outcome`, {
+      status: 'adjourned',
+      adjournment_reason: 'short',
+    });
+    check('Adjournment without a written reason is rejected (400)', noReasonAdjourn.status === 400, `got ${noReasonAdjourn.status}`);
+    const completeHearing = await judge.req('POST', `/api/v1/hearings/${firstHearingId}/outcome`, {
+      status: 'completed',
+      attendance: [
+        { role: 'judge', name: 'Judge Demo (DEMO)', present: true },
+        { role: 'claimant', name: 'Claimant Demo (DEMO)', present: false },
+      ],
+      outcome_notes: 'Hearing completed and minutes recorded (DEMO).',
+      procedural_minutes: 'The parties were heard and evidence admitted (DEMO).',
+    });
+    check(
+      'Judge records attendance and outcome minutes',
+      completeHearing.status === 200 && completeHearing.body?.hearing?.status === 'completed' && (completeHearing.body?.hearing?.attendance ?? []).length === 2,
+      `got ${completeHearing.status}`
+    );
+    const wfHearing = await judge.req('POST', '/api/v1/hearings', {
+      case_id: wfCaseId,
+      courtroom: 'Qolka TEST-WF',
+      presiding_judge_id: judgeMe.body?.user?.id,
+      scheduled_date: '2027-02-10',
+      scheduled_time: '10:00',
+      duration_minutes: 45,
+      hearing_type: 'case_management',
+    });
+    check('Judge schedules a follow-up hearing', wfHearing.status === 201, `got ${wfHearing.status} ${wfHearing.body?.message ?? ''}`);
+    const nextHearingConflict = await judge.req('POST', `/api/v1/hearings/${wfHearing.body?.hearing?.id}/outcome`, {
+      status: 'adjourned',
+      adjournment_reason: 'The presiding judge is unavailable on the proposed date (DEMO).',
+      next_hearing: {
+        hearing_type: 'case_management',
+        scheduled_date: '2027-01-15',
+        scheduled_time: '09:00',
+        duration_minutes: 60,
+        courtroom: 'Qolka TEST-INT',
+        presiding_judge_id: judgeMe.body?.user?.id,
+      },
+    });
+    check('Next hearing with a courtroom conflict is rejected (409)', nextHearingConflict.status === 409, `got ${nextHearingConflict.status} ${nextHearingConflict.body?.error ?? ''}`);
+    const adjournWithNext = await judge.req('POST', `/api/v1/hearings/${wfHearing.body?.hearing?.id}/outcome`, {
+      status: 'adjourned',
+      adjournment_reason: 'Both parties requested additional time to file submissions (DEMO).',
+      next_hearing: {
+        hearing_type: 'case_management',
+        scheduled_date: '2027-02-24',
+        scheduled_time: '11:30',
+        duration_minutes: 45,
+        courtroom: 'Qolka TEST-WF',
+        presiding_judge_id: judgeMe.body?.user?.id,
+      },
+    });
+    check(
+      'Adjournment with a reason creates the authorized next hearing',
+      adjournWithNext.status === 200 && adjournWithNext.body?.hearing?.status === 'adjourned' && Boolean(adjournWithNext.body?.nextHearing?.id),
+      `got ${adjournWithNext.status} next=${adjournWithNext.body?.nextHearing?.hearing_code ?? 'none'}`
+    );
+
+    // 17f. Judgments — revisions are recorded, approval stays judicial and author/presiding scoped
+    const revisionDraft = await judge.req('POST', '/api/v1/judgments', {
+      case_id: anyCaseId,
+      presiding_judge_id: judgeMe.body?.user?.id,
+      judgment_type: 'final_judgment',
+      title_so: 'Go\'aan Qabyo ah oo Dib-u-eegis Leh (DEMO)',
+      title_en: 'Draft Judgment With Revision (DEMO)',
+      legal_basis_so: 'Qodobka 12aad (DEMO).',
+      legal_basis_en: 'Article 12 (DEMO).',
+      operative_text_so: 'Go\'aan qabyo ah oo tijaabo ah (DEMO).',
+      operative_text_en: 'Demonstration draft determination (DEMO).',
+      judicial_declaration: true,
+    });
+    check('Judge records a draft judgment for revision workflow', revisionDraft.status === 201, `got ${revisionDraft.status}`);
+    const revisionDraftId = revisionDraft.body?.judgment?.id;
+    const shortRevision = await judge.req('PATCH', `/api/v1/judgments/${revisionDraftId}/revise`, { notes: 'typo' });
+    check('Revision with a short note is rejected (400)', shortRevision.status === 400, `got ${shortRevision.status}`);
+    const revision = await judge.req('PATCH', `/api/v1/judgments/${revisionDraftId}/revise`, {
+      notes: 'Corrected the statutory reference after reviewing the case file (DEMO).',
+      operative_text_en: 'Corrected demonstration determination text (DEMO).',
+    });
+    check('Judge records a documented revision', revision.status === 200, `got ${revision.status} ${revision.body?.message ?? ''}`);
+    const revisionHistory = await judge.req('GET', `/api/v1/judgments/${revisionDraftId}/revisions`);
+    check(
+      'Revision history is retained with the author',
+      revisionHistory.status === 200 && (revisionHistory.body?.revisions ?? []).length === 1 && Boolean(revisionHistory.body?.revisions?.[0]?.revised_by_name_en),
+      `rows=${revisionHistory.body?.revisions?.length}`
+    );
+    const adminApprove = await courtAdmin.req('POST', `/api/v1/judgments/${revisionDraftId}/approve`);
+    check('Court Administrator can never approve a judgment (403)', adminApprove.status === 403, `got ${adminApprove.status}`);
+    const clerkApproveDraft = await clerk.req('POST', `/api/v1/judgments/${revisionDraftId}/approve`);
+    check('Court Clerk can never approve a judgment (403)', clerkApproveDraft.status === 403, `got ${clerkApproveDraft.status}`);
+    const nonAuthorJudgeApprove = await appealJudge.req('POST', `/api/v1/judgments/${revisionDraftId}/approve`);
+    check('A judge who is neither author nor presiding cannot approve (403)', nonAuthorJudgeApprove.status === 403, `got ${nonAuthorJudgeApprove.status}`);
+    const chiefApprove = await chief.req('POST', `/api/v1/judgments/${revisionDraftId}/approve`);
+    check('Chief Justice approves and issues the revised judgment', chiefApprove.status === 200 && chiefApprove.body?.judgment?.status === 'approved_issued', `got ${chiefApprove.status}`);
+
+    // 17g. Appeals — hierarchy-validated transfer with retained history
+    const judgmentsForAppeal = await clerk.req('GET', '/api/v1/judgments?limit=200');
+    const districtJudgment = (judgmentsForAppeal.body?.judgments ?? []).find(
+      (j: any) => j.status === 'approved_issued' && String(j.court_id) === String(districtCourt.id) && j.case_confidentiality === 'public_record'
+    );
+    let wfAppealId: string | undefined;
+    if (districtJudgment) {
+      const filed = await clerk.req('POST', '/api/v1/appeals', {
+        original_case_id: districtJudgment.case_id,
+        appealed_judgment_id: districtJudgment.id,
+        appellate_court_id: wfRegionalCourt.id,
+        appellant_demo: 'Bixiye Tijaabo (DEMO)',
+        respondent_demo: 'Jawaabe Tijaabo (DEMO)',
+        grounds_so: 'Saldhigyo racfaan oo tijaabo ah (DEMO).',
+        grounds_en: 'Demonstration appeal grounds (DEMO).',
+        filed_date: '2026-12-22',
+      });
+      wfAppealId = filed.body?.appeal?.id;
+      check(
+        'Clerk files an appeal to a higher regional court',
+        filed.status === 201 && filed.body?.appeal?.appellate_court_id === wfRegionalCourt.id,
+        `got ${filed.status} ${filed.body?.message ?? ''}`
+      );
+    } else {
+      check('Appeal transfer prerequisite (public district approved judgment)', false, 'no approved district judgment found');
+    }
+    if (wfAppealId) {
+      const beforeTransfer = await judge.req('GET', `/api/v1/appeals/${wfAppealId}/transfers`);
+      check('Appeal transfer history is empty before transfer', beforeTransfer.status === 200 && (beforeTransfer.body?.transfers ?? []).length === 0);
+      const sameCourtTransfer = await judge.req('POST', `/api/v1/appeals/${wfAppealId}/transfer`, {
+        to_court_id: wfRegionalCourt.id,
+        reason: 'Transfer to the same court must be rejected (DEMO).',
+      });
+      check('Transfer to the same court is rejected (400)', sameCourtTransfer.status === 400, `got ${sameCourtTransfer.status}`);
+      const inferiorTransfer = await judge.req('POST', `/api/v1/appeals/${wfAppealId}/transfer`, {
+        to_court_id: districtCourt.id,
+        reason: 'Transfer down to an inferior court must be rejected (DEMO).',
+      });
+      check('Transfer down the hierarchy is rejected (400)', inferiorTransfer.status === 400, `got ${inferiorTransfer.status}`);
+      const recordsTransfer = await records.req('POST', `/api/v1/appeals/${wfAppealId}/transfer`, {
+        to_court_id: wfAppealCourt.id,
+        reason: 'Records officer cannot authorize transfers (DEMO).',
+      });
+      check('Records officer cannot authorize an appeal transfer (403)', recordsTransfer.status === 403, `got ${recordsTransfer.status}`);
+      const validTransfer = await judge.req('POST', `/api/v1/appeals/${wfAppealId}/transfer`, {
+        to_court_id: wfAppealCourt.id,
+        reason: 'The appeal raises a question of law that requires the Court of Appeal (DEMO).',
+      });
+      check(
+        'Judge transfers the appeal to the higher court',
+        validTransfer.status === 201 && validTransfer.body?.appeal?.appellate_court_id === wfAppealCourt.id,
+        `got ${validTransfer.status} ${validTransfer.body?.message ?? ''}`
+      );
+      const afterTransfer = await clerk.req('GET', `/api/v1/appeals/${wfAppealId}/transfers`);
+      check(
+        'Transfer history retains the authorized transfer',
+        afterTransfer.status === 200 && (afterTransfer.body?.transfers ?? []).length === 1 && Boolean(afterTransfer.body?.transfers?.[0]?.reason),
+        `rows=${afterTransfer.body?.transfers?.length}`
+      );
+    }
+
+    // 17h. Digital archive — server-side search + confidentiality filtering
+    const archiveByNumber = await judge.req('GET', '/api/v1/archives?q=RCMS/DC-LC');
+    check(
+      'Archive search by case number returns matches',
+      archiveByNumber.status === 200 && (archiveByNumber.body?.archives ?? []).length >= 1,
+      `rows=${archiveByNumber.body?.archives?.length}`
+    );
+    const archiveByYear = await judge.req('GET', '/api/v1/archives?year=2025');
+    check(
+      'Archive search filters by year',
+      archiveByYear.status === 200 && (archiveByYear.body?.archives ?? []).every((a: any) => Number(a.archive_year) === 2025),
+      `rows=${archiveByYear.body?.archives?.length}`
+    );
+    const archiveByType = await judge.req('GET', '/api/v1/archives?case_type=civil');
+    check(
+      'Archive search filters by case type',
+      archiveByType.status === 200 && (archiveByType.body?.archives ?? []).every((a: any) => a.case_type === 'civil'),
+      `rows=${archiveByType.body?.archives?.length}`
+    );
+    const judgeArchives = await judge.req('GET', '/api/v1/archives');
+    const clerkArchives = await clerk.req('GET', '/api/v1/archives');
+    const confidentialArchive = (judgeArchives.body?.archives ?? []).find((a: any) => a.confidentiality_level === 'confidential_archive');
+    if (confidentialArchive) {
+      const leaked = (clerkArchives.body?.archives ?? []).some((a: any) => a.id === confidentialArchive.id);
+      check('Confidential archive entries are hidden from non-privileged staff', !leaked, `clerk rows=${clerkArchives.body?.archives?.length}`);
+    }
+
+    // 17i. Dashboard — role-specific task queues and labels
+    const clerkDash = await clerk.req('GET', '/api/v1/reports/dashboard');
+    const clerkTasks: any[] = clerkDash.body?.tasks ?? [];
+    check(
+      'Dashboard returns role-specific task queues with links + bilingual labels',
+      clerkDash.status === 200 &&
+        clerkTasks.length > 0 &&
+        clerkTasks.every((task) => typeof task.count === 'number' && typeof task.link === 'string' && Boolean(task.label_so) && Boolean(task.label_en)) &&
+        Boolean(clerkDash.body?.role_label_so) &&
+        Boolean(clerkDash.body?.role_label_en),
+      `tasks=${clerkTasks.length} role=${clerkDash.body?.role_label_en ?? 'n/a'}`
+    );
+    check(
+      'Dashboard task queues point only at workflow routes the role can open',
+      clerkTasks.every((task) => ['/review', '/assignments', '/hearings', '/judgments', '/appeals', '/archives', '/cases'].some((p) => String(task.link).startsWith(p))),
+      clerkTasks.map((task) => task.link).join(',')
+    );
 
     // 16. Logout revokes session
     const logoutClient = makeClient(base);

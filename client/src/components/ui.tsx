@@ -105,6 +105,16 @@ const STATUS_STYLES: Record<string, string> = {
   suspended: 'bg-red-100 text-red-900 border-red-300',
   inactive: 'bg-slate-200 text-slate-800 border-slate-300',
   external_tracking_only: 'bg-navy-900 text-white border-navy-900',
+  // workflow modules
+  accepted: 'bg-emerald-100 text-emerald-900 border-emerald-300',
+  returned_for_correction: 'bg-orange-100 text-orange-900 border-orange-300',
+  initial_assignment: 'bg-sky-100 text-sky-900 border-sky-300',
+  reassignment: 'bg-indigo-100 text-indigo-900 border-indigo-300',
+  final_judgment: 'bg-emerald-100 text-emerald-900 border-emerald-300',
+  settlement: 'bg-sky-100 text-sky-900 border-sky-300',
+  withdrawal: 'bg-slate-200 text-slate-800 border-slate-300',
+  transfer_out: 'bg-violet-100 text-violet-900 border-violet-300',
+  other: 'bg-slate-100 text-slate-800 border-slate-300',
 };
 
 export function StatusBadge({ value, label }: { value: string; label?: string }) {
@@ -336,6 +346,131 @@ export function DetailRow({ label, children }: { label: string; children: ReactN
     <div className="border-b border-slate-100 pb-2">
       <dt className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">{label}</dt>
       <dd className="mt-0.5 break-words text-sm text-slate-900">{children}</dd>
+    </div>
+  );
+}
+
+/* ---------- Confirm dialog for sensitive actions ---------- */
+export function ConfirmDialog({
+  open,
+  title,
+  message,
+  confirmLabel,
+  cancelLabel,
+  busy,
+  destructive,
+  onConfirm,
+  onClose,
+  children,
+}: {
+  open: boolean;
+  title: string;
+  message: string;
+  confirmLabel: string;
+  cancelLabel?: string;
+  busy?: boolean;
+  destructive?: boolean;
+  onConfirm: () => void;
+  onClose: () => void;
+  children?: ReactNode;
+}) {
+  const { t } = useLang();
+  return (
+    <Modal open={open} onClose={onClose} title={title}>
+      <div className="space-y-4">
+        <p className="text-sm leading-relaxed text-slate-700">{message}</p>
+        {children}
+        <div className="flex flex-wrap items-center justify-end gap-2 border-t border-slate-100 pt-4">
+          <GhostButton type="button" onClick={onClose}>
+            {cancelLabel ?? t('cancel')}
+          </GhostButton>
+          <button
+            type="button"
+            onClick={onConfirm}
+            disabled={busy}
+            className={`inline-flex items-center justify-center gap-2 rounded-lg px-4 py-2 text-sm font-semibold text-white shadow-sm transition disabled:cursor-not-allowed disabled:opacity-60 ${
+              destructive ? 'bg-red-700 hover:bg-red-800' : 'bg-navy-900 hover:bg-navy-700'
+            }`}
+          >
+            {busy && <Loader2 className="h-4 w-4 animate-spin" />}
+            {confirmLabel}
+          </button>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+/* ---------- Tabs ---------- */
+export function Tabs<T extends string>({
+  tabs,
+  active,
+  onChange,
+}: {
+  tabs: Array<{ id: T; label: string; count?: number; icon?: ReactNode }>;
+  active: T;
+  onChange: (id: T) => void;
+}) {
+  return (
+    <div className="flex gap-1 overflow-x-auto border-b border-slate-200 pb-0" role="tablist">
+      {tabs.map((tab) => (
+        <button
+          key={tab.id}
+          type="button"
+          role="tab"
+          aria-selected={active === tab.id}
+          onClick={() => onChange(tab.id)}
+          className={`flex shrink-0 items-center gap-2 rounded-t-lg border-b-2 px-3.5 py-2.5 text-sm font-semibold transition ${
+            active === tab.id
+              ? 'border-gold-500 bg-white text-navy-900'
+              : 'border-transparent text-slate-500 hover:bg-slate-50 hover:text-navy-800'
+          }`}
+        >
+          {tab.icon}
+          {tab.label}
+          {typeof tab.count === 'number' && (
+            <span className={`rounded-full px-1.5 py-0.5 text-[10px] font-bold ${active === tab.id ? 'bg-navy-900 text-white' : 'bg-slate-200 text-slate-700'}`}>
+              {tab.count}
+            </span>
+          )}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+/* ---------- Error alert with retry ---------- */
+export function ErrorAlert({ message, onRetry }: { message: string; onRetry?: () => void }) {
+  const { t } = useLang();
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-red-300 bg-red-50 px-4 py-3 text-sm text-red-900">
+      <span className="flex items-start gap-2">
+        <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0" />
+        <span>{message}</span>
+      </span>
+      {onRetry && (
+        <GhostButton type="button" onClick={onRetry} className="border-red-300 text-red-900 hover:border-red-600">
+          {t('tryAgain')}
+        </GhostButton>
+      )}
+    </div>
+  );
+}
+
+/* ---------- Small info tile ---------- */
+export function StatTile({ label, value, accent = 'navy' }: { label: string; value: string | number; accent?: 'navy' | 'gold' | 'emerald' | 'amber' }) {
+  const styles =
+    accent === 'gold'
+      ? 'border-gold-300 bg-gold-100/50 text-gold-600'
+      : accent === 'emerald'
+        ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+        : accent === 'amber'
+          ? 'border-amber-200 bg-amber-50 text-amber-800'
+          : 'border-navy-100 bg-navy-50 text-navy-900';
+  return (
+    <div className={`rounded-xl border px-4 py-3 ${styles}`}>
+      <p className="text-[11px] font-semibold uppercase tracking-wide opacity-80">{label}</p>
+      <p className="mt-1 font-display text-2xl font-bold leading-none">{value}</p>
     </div>
   );
 }

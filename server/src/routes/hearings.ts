@@ -4,11 +4,33 @@ import { requireAuth, requirePermission, denyAndAudit } from '../middleware/auth
 import { getPool } from '../db/postgres.js';
 import { recordAuditEvent } from '../security/audit.js';
 import { dateOnly, getActiveGrantCaseIds, isConfidentialHidden, isPrivilegedForCase, timeOnly } from '../security/guards.js';
+import { actorFrom, recordCaseEvent } from '../services/caseWorkflow.js';
 
 export const hearingsRouter = Router();
 hearingsRouter.use(requireAuth);
 
-const HEARING_SELECT = `
+/** Start time + duration → end time (HH:MM), used by the schedule/conflict views. */
+export function hearingEndTime(startTime: string, durationMinutes: number): string {
+  const [h, m] = timeOnly(startTime).split(':').map((v) => Number(v) || 0);
+  const total = h * 60 + m + Math.max(0, durationMinutes || 0);
+  const hh = Math.floor((total % (24 * 60)) / 60);
+  const mm = total % 60;
+  return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+}
+
+function normaliseAttendance(value: unknown): Array<{ role: string; name: string; present: boolean }> | null {
+  if (!Array.isArray(value)) return null;
+  return value
+    .filter((entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === 'object'))
+    .slice(0, 40)
+    .map((entry) => ({
+      role: String(entry.role ?? 'party').slice(0, 60),
+      name: String(entry.name ?? '').slice(0, 200),
+      present: Boolean(entry.present),
+    }));
+}
+
+export const HEARING_SELECT = `
   SELECT h.*,
     cs.case_number, cs.title_so AS case_title_so, cs.title_en AS case_title_en,
     cs.confidentiality_level AS case_confidentiality, cs.assigned_judge_id AS case_assigned_judge_id,
@@ -20,7 +42,7 @@ const HEARING_SELECT = `
   JOIN users j ON j.id = h.presiding_judge_id
 `;
 
-function mapHearing(row: Record<string, unknown>, privileged: boolean) {
+export function mapHearing(row: Record<string, unknown>, privileged: boolean) {
   const restricted = row.case_confidentiality && row.case_confidentiality !== 'public_record' && !privileged;
   return {
     id: String(row.id),
@@ -44,6 +66,11 @@ function mapHearing(row: Record<string, unknown>, privileged: boolean) {
     status: row.status,
     procedural_minutes: restricted ? null : ((row.procedural_minutes as string | null) ?? null),
     recorded_by_id: row.recorded_by_id ? String(row.recorded_by_id) : null,
+    scheduled_end_time: hearingEndTime(timeOnly(row.scheduled_time), Number(row.duration_minutes)),
+    attendance: restricted ? null : (normaliseAttendance(row.attendance_json) ?? null),
+    outcome_notes: restricted ? null : ((row.outcome_notes as string | null) ?? null),
+    adjournment_reason: restricted ? null : ((row.adjournment_reason as string | null) ?? null),
+    next_hearing_id: row.next_hearing_id ? String(row.next_hearing_id) : null,
     is_demo_data: Boolean(row.is_demo_data),
     created_at: row.created_at ? new Date(row.created_at as string).toISOString() : '',
     updated_at: row.updated_at ? new Date(row.updated_at as string).toISOString() : '',
@@ -61,26 +88,123 @@ const createSchema = z.object({
   procedural_minutes: z.string().max(8000).nullable().optional(),
 });
 
-async function findCourtroomConflict(
+export interface ScheduleConflictItem {
+  id: string;
+  hearing_code: string;
+  courtroom: string;
+  scheduled_date: string;
+  scheduled_time: string;
+  scheduled_end_time: string;
+  judge_name_en: string;
+  judge_name_so: string;
+}
+
+export interface ScheduleConflicts {
+  courtroom: ScheduleConflictItem[];
+  judge: ScheduleConflictItem[];
+}
+
+/**
+ * Detect courtroom and presiding-judge double bookings for a proposed slot.
+ * A slot clashes when it overlaps an existing scheduled/completed hearing either
+ * in the same courtroom or for the same judicial officer.
+ */
+async function findScheduleConflicts(
   courtId: string,
   courtroom: string,
+  judgeId: string | null,
   date: string,
   time: string,
   durationMinutes: number,
   excludeId?: string
-): Promise<boolean> {
+): Promise<ScheduleConflicts> {
   const pool = getPool();
   const startTime = time.length === 5 ? `${time}:00` : time;
+  const params: unknown[] = [date, startTime, String(durationMinutes), courtId, courtroom, judgeId];
+  let exclude = '';
+  if (excludeId) {
+    params.push(excludeId);
+    exclude = `AND h.id <> $${params.length}`;
+  }
   const res = await pool.query(
-    `SELECT id FROM hearings
-     WHERE court_id = $1 AND courtroom = $2 AND scheduled_date = $3
-       AND status IN ('scheduled','completed')
-       AND ($4::time) < (scheduled_time + (duration_minutes || ' minutes')::interval)
-       AND (($4::time) + ($5 || ' minutes')::interval) > scheduled_time
-       ${excludeId ? 'AND id <> $6' : ''}`,
-    excludeId ? [courtId, courtroom, date, startTime, String(durationMinutes), excludeId] : [courtId, courtroom, date, startTime, String(durationMinutes)]
+    `SELECT h.id, h.hearing_code, h.courtroom, h.scheduled_date, h.scheduled_time, h.duration_minutes,
+            h.court_id, h.presiding_judge_id,
+            j.full_name_en AS judge_name_en, j.full_name_so AS judge_name_so
+     FROM hearings h JOIN users j ON j.id = h.presiding_judge_id
+     WHERE h.status IN ('scheduled','completed')
+       AND h.scheduled_date = $1
+       AND ($2::time) < (h.scheduled_time + (h.duration_minutes || ' minutes')::interval)
+       AND (($2::time) + ($3 || ' minutes')::interval) > h.scheduled_time
+       AND ((h.court_id = $4 AND h.courtroom = $5) OR ($6::uuid IS NOT NULL AND h.presiding_judge_id = $6::uuid))
+       ${exclude}
+     ORDER BY h.scheduled_time ASC`,
+    params
   );
-  return res.rows.length > 0;
+  const courtroomConflicts: ScheduleConflictItem[] = [];
+  const judgeConflicts: ScheduleConflictItem[] = [];
+  for (const row of res.rows) {
+    const item: ScheduleConflictItem = {
+      id: String(row.id),
+      hearing_code: String(row.hearing_code),
+      courtroom: String(row.courtroom),
+      scheduled_date: dateOnly(row.scheduled_date),
+      scheduled_time: timeOnly(row.scheduled_time),
+      scheduled_end_time: hearingEndTime(timeOnly(row.scheduled_time), Number(row.duration_minutes)),
+      judge_name_en: String(row.judge_name_en ?? ''),
+      judge_name_so: String(row.judge_name_so ?? ''),
+    };
+    if (String(row.court_id) === String(courtId) && String(row.courtroom) === String(courtroom)) {
+      courtroomConflicts.push(item);
+    }
+    if (judgeId && String(row.presiding_judge_id) === String(judgeId)) judgeConflicts.push(item);
+  }
+  return { courtroom: courtroomConflicts, judge: judgeConflicts };
+}
+
+const conflictsQuerySchema = z.object({
+  court_id: z.string().uuid(),
+  courtroom: z.string().min(1).max(120),
+  presiding_judge_id: z.string().uuid().optional(),
+  scheduled_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  scheduled_time: z.string().regex(/^\d{2}:\d{2}(:\d{2})?$/),
+  duration_minutes: z.coerce.number().int().min(15).max(480),
+  exclude_hearing_id: z.string().uuid().optional(),
+});
+
+/** GET /hearings/conflicts — preview courtroom and judge conflicts before scheduling. */
+hearingsRouter.get('/conflicts', requirePermission('hearings:view'), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const parsed = conflictsQuerySchema.safeParse(req.query);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Invalid conflict query parameters.', details: parsed.error.issues });
+      return;
+    }
+    const d = parsed.data;
+    const conflicts = await findScheduleConflicts(
+      d.court_id,
+      d.courtroom,
+      d.presiding_judge_id ?? null,
+      d.scheduled_date,
+      d.scheduled_time,
+      d.duration_minutes,
+      d.exclude_hearing_id
+    );
+    res.json({ conflicts, hasCourtroomConflict: conflicts.courtroom.length > 0, hasJudgeConflict: conflicts.judge.length > 0 });
+  } catch (err) {
+    next(err);
+  }
+});
+
+async function nextHearingCode(): Promise<string> {
+  const pool = getPool();
+  const year = new Date().getFullYear();
+  // Derive the next sequence from the highest existing code suffix (COUNT would collide
+  // with the seeded HRG-YYYY-00xx series once hearings are deleted or imported).
+  const seq = await pool.query(
+    `SELECT COALESCE(MAX(split_part(hearing_code, '-', 3)::int), 0)::int AS n
+     FROM hearings WHERE hearing_code ~ '^HRG-[0-9]{4}-[0-9]+$'`
+  );
+  return `HRG-${year}-${String(Number(seq.rows[0].n) + 1).padStart(4, '0')}`;
 }
 
 hearingsRouter.get('/', requirePermission('hearings:view'), async (req: Request, res: Response, next: NextFunction) => {
@@ -156,7 +280,15 @@ hearingsRouter.post('/', requirePermission('hearings:schedule'), async (req: Req
     }
 
     const courtId = String(kase.court_id);
-    if (await findCourtroomConflict(courtId, d.courtroom, d.scheduled_date, d.scheduled_time, d.duration_minutes)) {
+    const conflicts = await findScheduleConflicts(
+      courtId,
+      d.courtroom,
+      d.presiding_judge_id,
+      d.scheduled_date,
+      d.scheduled_time,
+      d.duration_minutes
+    );
+    if (conflicts.courtroom.length > 0 || conflicts.judge.length > 0) {
       await recordAuditEvent({
         actorId: req.user!.id,
         actorUsername: req.user!.username,
@@ -165,19 +297,33 @@ hearingsRouter.post('/', requirePermission('hearings:schedule'), async (req: Req
         entityType: 'hearing',
         entityId: null,
         outcome: 'WARNING',
-        details: { courtId, courtroom: d.courtroom, date: d.scheduled_date, time: d.scheduled_time },
+        details: {
+          courtId,
+          courtroom: d.courtroom,
+          date: d.scheduled_date,
+          time: d.scheduled_time,
+          courtroomConflicts: conflicts.courtroom.length,
+          judgeConflicts: conflicts.judge.length,
+        },
         req,
       });
+      if (conflicts.courtroom.length > 0) {
+        res.status(409).json({
+          error: 'COURTROOM_CONFLICT',
+          message: 'This courtroom is already booked at that date and time. Please choose another slot or courtroom.',
+          conflicts,
+        });
+        return;
+      }
       res.status(409).json({
-        error: 'COURTROOM_CONFLICT',
-        message: 'This courtroom is already booked at that date and time. Please choose another slot or courtroom.',
+        error: 'JUDGE_CONFLICT',
+        message: 'The presiding judge already has a hearing at that date and time. Please choose another judge or slot.',
+        conflicts,
       });
       return;
     }
 
-    const year = new Date().getFullYear();
-    const seq = await pool.query('SELECT COUNT(*)::int AS c FROM hearings');
-    const hearingCode = `HRG-${year}-${String(Number(seq.rows[0].c) + 1).padStart(4, '0')}`;
+    const hearingCode = await nextHearingCode();
 
     const inserted = await pool.query(
       `INSERT INTO hearings (
@@ -211,6 +357,20 @@ hearingsRouter.post('/', requirePermission('hearings:schedule'), async (req: Req
       outcome: 'SUCCESS',
       details: { hearingCode, caseNumber: hearing.case_number, date: hearing.scheduled_date, courtroom: hearing.courtroom },
       req,
+    });
+    await recordCaseEvent({
+      caseId: hearing.case_id,
+      eventType: 'hearing',
+      actor: actorFrom(req.user!),
+      summarySo: `Dhageysi la qorsheeyay (${hearingCode})`,
+      summaryEn: `Hearing scheduled (${hearingCode})`,
+      details: {
+        hearing_code: hearingCode,
+        date: hearing.scheduled_date,
+        start_time: hearing.scheduled_time,
+        end_time: hearing.scheduled_end_time,
+        courtroom: hearing.courtroom,
+      },
     });
     res.status(201).json({ hearing });
   } catch (err) {
@@ -261,9 +421,24 @@ hearingsRouter.patch('/:id', async (req: Request, res: Response, next: NextFunct
     const newCourtroom = typeof body.courtroom === 'string' ? body.courtroom : String(current.courtroom);
     const newDuration = typeof body.duration_minutes === 'number' ? body.duration_minutes : Number(current.duration_minutes);
 
-    if (isReschedule && await findCourtroomConflict(String(current.court_id), newCourtroom, newDate, newTime, newDuration, String(current.id))) {
-      res.status(409).json({ error: 'COURTROOM_CONFLICT', message: 'This courtroom is already booked at that date and time.' });
-      return;
+    if (isReschedule) {
+      const conflicts = await findScheduleConflicts(
+        String(current.court_id),
+        newCourtroom,
+        String(current.presiding_judge_id),
+        newDate,
+        newTime,
+        newDuration,
+        String(current.id)
+      );
+      if (conflicts.courtroom.length > 0) {
+        res.status(409).json({ error: 'COURTROOM_CONFLICT', message: 'This courtroom is already booked at that date and time.', conflicts });
+        return;
+      }
+      if (conflicts.judge.length > 0) {
+        res.status(409).json({ error: 'JUDGE_CONFLICT', message: 'The presiding judge already has a hearing at that date and time.', conflicts });
+        return;
+      }
     }
 
     const updates: string[] = [];
@@ -311,6 +486,173 @@ hearingsRouter.patch('/:id', async (req: Request, res: Response, next: NextFunct
       req,
     });
     res.json({ hearing });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/* ================================================================== *
+ * MODULE 3 — HEARING OUTCOME, ATTENDANCE, ADJOURNMENT & NEXT HEARING
+ * ================================================================== */
+
+const outcomeSchema = z.object({
+  status: z.enum(['completed', 'adjourned', 'cancelled']),
+  attendance: z
+    .array(z.object({ role: z.string().min(1).max(60), name: z.string().max(200), present: z.boolean() }))
+    .max(40)
+    .optional(),
+  outcome_notes: z.string().max(8000).optional(),
+  adjournment_reason: z.string().max(4000).optional(),
+  procedural_minutes: z.string().max(8000).optional(),
+  next_hearing: z
+    .object({
+      hearing_type: z.enum(['first_hearing', 'evidence_session', 'plea_hearing', 'judgment_delivery', 'appellate_review', 'case_management']),
+      scheduled_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+      scheduled_time: z.string().regex(/^\d{2}:\d{2}(:\d{2})?$/),
+      duration_minutes: z.number().int().min(15).max(480).default(60),
+      courtroom: z.string().min(1).max(120).optional(),
+      presiding_judge_id: z.string().uuid().optional(),
+    })
+    .nullable()
+    .optional(),
+});
+
+/** POST /hearings/:id/outcome — attendance, outcome, adjournment reason, next hearing. */
+hearingsRouter.post('/:id/outcome', requirePermission('hearings:record_minutes'), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const pool = getPool();
+    const existing = await pool.query(`${HEARING_SELECT} WHERE h.id = $1`, [req.params.id]);
+    if (existing.rows.length === 0) {
+      res.status(404).json({ error: 'NOT_FOUND', message: 'Hearing not found.' });
+      return;
+    }
+    const current = existing.rows[0];
+    const grants = await getActiveGrantCaseIds(req.user!.id);
+    if (isConfidentialHidden(req.user!, {
+      confidentiality_level: String(current.case_confidentiality),
+      assigned_judge_id: (current.case_assigned_judge_id as string | null) ?? null,
+      id: String(current.case_id),
+    }, grants)) {
+      await denyAndAudit(req, res, {
+        action: 'HEARING_OUTCOME_DENIED',
+        entityType: 'hearing',
+        entityId: String(current.id),
+        reason: 'This hearing belongs to a confidential case sealed from your account.',
+      });
+      return;
+    }
+    const parsed = outcomeSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Invalid hearing outcome data.', details: parsed.error.issues });
+      return;
+    }
+    const d = parsed.data;
+    const adjournmentReason = (d.adjournment_reason ?? '').trim();
+    if (d.status === 'adjourned' && adjournmentReason.length < 10) {
+      res.status(400).json({
+        error: 'ADJOURNMENT_REASON_REQUIRED',
+        message: 'Adjourning a hearing requires a written reason of at least 10 characters.',
+      });
+      return;
+    }
+
+    let nextHearingId: string | null = null;
+    let nextHearing: ReturnType<typeof mapHearing> | null = null;
+    if (d.next_hearing) {
+      const nh = d.next_hearing;
+      const caseId = String(current.case_id);
+      const courtId = String(current.court_id);
+      const courtroom = (nh.courtroom ?? String(current.courtroom)).trim();
+      const judgeId = nh.presiding_judge_id ?? String(current.presiding_judge_id);
+      const judgeRes = await pool.query('SELECT role, status FROM users WHERE id = $1', [judgeId]);
+      if (judgeRes.rows.length === 0 || !['judge', 'chief_justice'].includes(String(judgeRes.rows[0].role))) {
+        res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Presiding officer must be an authorized Judge or Chief Justice.' });
+        return;
+      }
+      const conflicts = await findScheduleConflicts(courtId, courtroom, judgeId, nh.scheduled_date, nh.scheduled_time, nh.duration_minutes);
+      if (conflicts.courtroom.length > 0 || conflicts.judge.length > 0) {
+        res.status(409).json({
+          error: conflicts.courtroom.length > 0 ? 'COURTROOM_CONFLICT' : 'JUDGE_CONFLICT',
+          message:
+            conflicts.courtroom.length > 0
+              ? 'The courtroom for the next hearing is already booked at that date and time.'
+              : 'The presiding judge already has a hearing at that date and time.',
+          conflicts,
+        });
+        return;
+      }
+      const code = await nextHearingCode();
+      const inserted = await pool.query(
+        `INSERT INTO hearings (hearing_code, case_id, court_id, courtroom, presiding_judge_id, scheduled_date, scheduled_time,
+           duration_minutes, hearing_type, status, is_demo_data)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'scheduled',TRUE) RETURNING id`,
+        [code, caseId, courtId, courtroom, judgeId, nh.scheduled_date, nh.scheduled_time, nh.duration_minutes, nh.hearing_type]
+      );
+      nextHearingId = String(inserted.rows[0].id);
+      const nextRes = await pool.query(`${HEARING_SELECT} WHERE h.id = $1`, [nextHearingId]);
+      nextHearing = mapHearing(nextRes.rows[0], true);
+      await recordCaseEvent({
+        caseId,
+        eventType: 'hearing',
+        actor: actorFrom(req.user!),
+        summarySo: `Dhageysiga xiga la qorsheeyay (${code})`,
+        summaryEn: `Next hearing scheduled (${code})`,
+        details: { hearing_code: code, date: nh.scheduled_date, start_time: nh.scheduled_time, courtroom },
+      });
+    }
+
+    const attendance = normaliseAttendance(d.attendance);
+    const updates: string[] = ['status = $1', 'recorded_by_id = $2', 'updated_at = NOW()'];
+    const values: unknown[] = [d.status, req.user!.id];
+    const push = (col: string, val: unknown) => {
+      values.push(val);
+      updates.push(`${col} = $${values.length}`);
+    };
+    if (attendance) push('attendance_json', JSON.stringify(attendance));
+    if (d.outcome_notes !== undefined) push('outcome_notes', d.outcome_notes.trim() || null);
+    if (d.status === 'adjourned') push('adjournment_reason', adjournmentReason);
+    else if (d.adjournment_reason !== undefined) push('adjournment_reason', adjournmentReason || null);
+    if (d.procedural_minutes !== undefined) push('procedural_minutes', d.procedural_minutes.trim() || null);
+    if (nextHearingId) push('next_hearing_id', nextHearingId);
+    values.push(req.params.id);
+    await pool.query(`UPDATE hearings SET ${updates.join(', ')} WHERE id = $${values.length}`, values);
+
+    const fetched = await pool.query(`${HEARING_SELECT} WHERE h.id = $1`, [req.params.id]);
+    const hearing = mapHearing(fetched.rows[0], isPrivilegedForCase(req.user!, {
+      confidentiality_level: String(fetched.rows[0].case_confidentiality),
+      assigned_judge_id: (fetched.rows[0].case_assigned_judge_id as string | null) ?? null,
+      id: String(fetched.rows[0].case_id),
+    }, grants));
+    await recordCaseEvent({
+      caseId: hearing.case_id,
+      eventType: 'hearing_outcome',
+      actor: actorFrom(req.user!),
+      summarySo: `Natiijada dhageysiga (${hearing.hearing_code}): ${d.status}`,
+      summaryEn: `Hearing outcome (${hearing.hearing_code}): ${d.status}`,
+      details: {
+        status: d.status,
+        adjournment_reason: d.status === 'adjourned' ? adjournmentReason : null,
+        attendance: attendance ?? [],
+      },
+    });
+    await recordAuditEvent({
+      actorId: req.user!.id,
+      actorUsername: req.user!.username,
+      actorRole: req.user!.role,
+      action: 'HEARING_OUTCOME_RECORDED',
+      entityType: 'hearing',
+      entityId: hearing.id,
+      outcome: 'SUCCESS',
+      details: {
+        hearingCode: hearing.hearing_code,
+        status: d.status,
+        adjournmentReason: d.status === 'adjourned' ? adjournmentReason : null,
+        nextHearingId,
+        attendanceEntries: attendance?.length ?? 0,
+      },
+      req,
+    });
+    res.json({ hearing, nextHearing });
   } catch (err) {
     next(err);
   }

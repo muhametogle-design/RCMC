@@ -1,14 +1,23 @@
 import type {
   Appeal,
+  AppealTransfer,
+  AssignmentQueueItem,
   AuditLogEntry,
   BackupRecord,
   CaseDocument,
   Court,
   CourtCase,
+  CaseAssignment,
+  CaseClosure,
+  CaseDetailBundle,
+  CaseReview,
+  CaseReviewQueueItem,
+  CaseTimelineEvent,
   DashboardSummary,
   DigitalArchive,
   Hearing,
   Judgment,
+  JudgmentRevision,
   SupremeCourtReferral,
   SystemSettingItem,
   UserProfile,
@@ -114,6 +123,31 @@ export const api = {
 
   // Cases
   cases: (qs = '') => request<{ cases: CourtCase[]; total: number; hiddenConfidentialCount: number }>(`/cases${qs}`),
+  caseWorkspace: (id: string) => request<CaseDetailBundle & { closures: CaseClosure[] }>(`/cases/${id}/workspace`),
+  caseTimeline: (id: string) => request<{ timeline: CaseTimelineEvent[] }>(`/cases/${id}/timeline`),
+  // Registrar review
+  reviewQueue: () =>
+    request<{ items: CaseReviewQueueItem[]; pendingCount: number; returnedCount: number }>('/cases/review-queue'),
+  reviewCase: (id: string, body: { decision: 'accepted' | 'returned_for_correction'; reason?: string; notes?: string }) =>
+    request<{ review: CaseReview; case: CourtCase }>(`/cases/${id}/review`, { method: 'POST', body: JSON.stringify(body) }),
+  caseReviews: (id: string) => request<{ reviews: CaseReview[] }>(`/cases/${id}/reviews`),
+  // Judicial assignment
+  assignmentQueue: (scope: 'pending' | 'all' = 'pending') =>
+    request<{ items: AssignmentQueueItem[]; scope: string; judges: UserProfile[] }>(`/cases/assignment-queue?scope=${scope}`),
+  assignCase: (id: string, body: { judge_id: string; reason?: string }) =>
+    request<{ assignment: CaseAssignment; case: CourtCase }>(`/cases/${id}/assign`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  caseAssignments: (id: string) => request<{ assignments: CaseAssignment[] }>(`/cases/${id}/assignments`),
+  // Case closure
+  closeCase: (id: string, body: { closure_type: string; reason_so: string; reason_en: string }) =>
+    request<{ closure: CaseClosure; case: CourtCase }>(`/cases/${id}/closure`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  caseClosureHistory: (id: string) =>
+    request<{ closures: CaseClosure[]; closure: CaseClosure | null }>(`/cases/${id}/closure`),
   caseDetail: (id: string) =>
     request<{ case: CourtCase; documents: CaseDocument[]; confidentialAccess: unknown[] }>(`/cases/${id}`),
   createCase: (body: unknown) => request<{ case: CourtCase }>('/cases', { method: 'POST', body: JSON.stringify(body) }),
@@ -142,6 +176,17 @@ export const api = {
   createHearing: (body: unknown) => request<{ hearing: Hearing }>('/hearings', { method: 'POST', body: JSON.stringify(body) }),
   updateHearing: (id: string, body: unknown) =>
     request<{ hearing: Hearing }>(`/hearings/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  hearingConflicts: (qs: string) =>
+    request<{
+      conflicts: { courtroom: ScheduleConflictItem[]; judge: ScheduleConflictItem[] };
+      hasCourtroomConflict: boolean;
+      hasJudgeConflict: boolean;
+    }>(`/hearings/conflicts?${qs}`),
+  recordHearingOutcome: (id: string, body: unknown) =>
+    request<{ hearing: Hearing; nextHearing: Hearing | null }>(`/hearings/${id}/outcome`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
 
   // Judgments
   judgments: (qs = '') => request<{ judgments: Judgment[] }>(`/judgments${qs}`),
@@ -149,12 +194,30 @@ export const api = {
     request<{ judgment: Judgment }>('/judgments', { method: 'POST', body: JSON.stringify(body) }),
   approveJudgment: (id: string) =>
     request<{ judgment: Judgment }>(`/judgments/${id}/approve`, { method: 'POST' }),
+  reviseJudgment: (id: string, body: unknown) =>
+    request<{ judgment: Judgment; revision: JudgmentRevision | null }>(`/judgments/${id}/revise`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  judgmentHistory: (id: string) =>
+    request<{
+      judgment: Judgment;
+      revisions: JudgmentRevision[];
+      author: { id: string; name_so: string | null; name_en: string | null; recorded_at: string | null };
+      approval: { id: string; name: string | null; approved_at: string | null } | null;
+    }>(`/judgments/${id}/revisions`),
 
   // Appeals & referrals
   appeals: (qs = '') => request<{ appeals: Appeal[] }>(`/appeals${qs}`),
   createAppeal: (body: unknown) => request<{ appeal: Appeal }>('/appeals', { method: 'POST', body: JSON.stringify(body) }),
   adjudicateAppeal: (id: string, body: unknown) =>
     request<{ appeal: Appeal }>(`/appeals/${id}/adjudicate`, { method: 'POST', body: JSON.stringify(body) }),
+  appealTransfers: (id: string) => request<{ transfers: AppealTransfer[] }>(`/appeals/${id}/transfers`),
+  transferAppeal: (id: string, body: { to_court_id: string; reason: string }) =>
+    request<{ transfer: AppealTransfer; appeal: Appeal }>(`/appeals/${id}/transfer`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
   referrals: () => request<{ referrals: SupremeCourtReferral[] }>('/appeals/supreme-referrals'),
   createReferral: (body: unknown) =>
     request<{ referral: SupremeCourtReferral }>('/appeals/supreme-referrals', { method: 'POST', body: JSON.stringify(body) }),
@@ -165,7 +228,7 @@ export const api = {
     }),
 
   // Archives
-  archives: () => request<{ archives: DigitalArchive[] }>('/archives'),
+  archives: (qs = '') => request<{ archives: DigitalArchive[] }>(`/archives${qs}`),
   archiveDetail: (id: string) => request<{ archive: DigitalArchive; documents: CaseDocument[] }>(`/archives/${id}`),
   createArchive: (body: unknown) =>
     request<{ archive: DigitalArchive }>('/archives', { method: 'POST', body: JSON.stringify(body) }),
@@ -192,6 +255,17 @@ export const api = {
     request<{ backups: BackupRecord[]; storage: StorageMetrics }>('/settings/backups'),
   createBackup: () => request<{ backup: BackupRecord; storage: StorageMetrics }>('/settings/backups', { method: 'POST' }),
 };
+
+export interface ScheduleConflictItem {
+  id: string;
+  hearing_code: string;
+  courtroom: string;
+  scheduled_date: string;
+  scheduled_time: string;
+  scheduled_end_time: string;
+  judge_name_en: string;
+  judge_name_so: string;
+}
 
 export interface StorageMetrics {
   documentsDir: string;

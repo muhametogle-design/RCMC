@@ -5,6 +5,7 @@ import {
   BarChart3,
   Building2,
   CalendarClock,
+  ClipboardCheck,
   FileText,
   Gavel,
   LayoutDashboard,
@@ -14,10 +15,11 @@ import {
   ScrollText,
   Settings as SettingsIcon,
   ShieldCheck,
+  UserCheck,
   Users,
   X,
 } from 'lucide-react';
-import { ROLE_DEFINITIONS, type Permission } from '@rcms/shared';
+import { ROLE_DEFINITIONS, type Permission, type UserRole } from '@rcms/shared';
 import { useAuth } from '../lib/auth.js';
 import { useLang } from '../lib/i18n.js';
 
@@ -28,6 +30,8 @@ interface NavItem {
     | 'navCourts'
     | 'navUsers'
     | 'navCases'
+    | 'navRegistrarReview'
+    | 'navAssignments'
     | 'navHearings'
     | 'navJudgments'
     | 'navAppeals'
@@ -37,6 +41,8 @@ interface NavItem {
     | 'navSettings';
   icon: ReactNode;
   permission: Permission;
+  /** Optional extra restriction: the RBAC permission alone is not enough. */
+  roles?: UserRole[];
 }
 
 const SECTIONS: Array<{ titleKey: 'navOverview' | 'navAdministration' | 'navJudicial' | 'navRecordsOversight' | 'navSystem'; items: NavItem[] }> = [
@@ -55,6 +61,20 @@ const SECTIONS: Array<{ titleKey: 'navOverview' | 'navAdministration' | 'navJudi
     titleKey: 'navJudicial',
     items: [
       { to: '/cases', labelKey: 'navCases', icon: <FileText className="h-[18px] w-[18px]" />, permission: 'cases:view' },
+      {
+        to: '/review',
+        labelKey: 'navRegistrarReview',
+        icon: <ClipboardCheck className="h-[18px] w-[18px]" />,
+        permission: 'cases:update',
+        roles: ['court_clerk', 'court_admin', 'chief_justice'],
+      },
+      {
+        to: '/assignments',
+        labelKey: 'navAssignments',
+        icon: <UserCheck className="h-[18px] w-[18px]" />,
+        permission: 'cases:update',
+        roles: ['court_admin', 'chief_justice'],
+      },
       { to: '/hearings', labelKey: 'navHearings', icon: <CalendarClock className="h-[18px] w-[18px]" />, permission: 'hearings:view' },
       { to: '/judgments', labelKey: 'navJudgments', icon: <Gavel className="h-[18px] w-[18px]" />, permission: 'judgments:view' },
       { to: '/appeals', labelKey: 'navAppeals', icon: <Scale className="h-[18px] w-[18px]" />, permission: 'appeals:view' },
@@ -117,7 +137,9 @@ export default function Layout() {
       {/* Nav */}
       <nav className="flex-1 overflow-y-auto px-3 py-4">
         {SECTIONS.map((section) => {
-          const visible = section.items.filter((item) => can(item.permission));
+          const visible = section.items.filter(
+            (item) => can(item.permission) && (!item.roles || (user ? item.roles.includes(user.role) : false))
+          );
           if (!visible.length) return null;
           return (
             <div key={section.titleKey} className="mb-4">

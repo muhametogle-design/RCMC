@@ -1,5 +1,5 @@
-import { useEffect, useState, type FormEvent } from 'react';
-import { Archive, Download, Eye, Plus, ShieldCheck, Upload } from 'lucide-react';
+import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { Archive, Download, Eye, Plus, RefreshCw, Search, ShieldCheck, Upload } from 'lucide-react';
 import type { CaseDocument, Court, CourtCase, DigitalArchive } from '@rcms/shared';
 import { api } from '../lib/api.js';
 import { useAuth } from '../lib/auth.js';
@@ -37,6 +37,8 @@ export default function ArchivesPage() {
   const [busy, setBusy] = useState(false);
   const [uploadFile, setUploadFile] = useState<File | null>(null);
   const [verified, setVerified] = useState<string | null>(null);
+  const [docVerify, setDocVerify] = useState<Record<string, 'valid' | 'invalid'>>({});
+  const [filters, setFilters] = useState({ q: '', court_id: '', year: '', case_type: '' });
 
   const [form, setForm] = useState({
     original_case_number: '',
@@ -62,12 +64,17 @@ export default function ArchivesPage() {
     notes_en: '',
   });
 
-  const load = async () => {
+  const load = useCallback(async (applied = filters) => {
     setLoading(true);
     setError(null);
     try {
+      const qs = new URLSearchParams();
+      if (applied.q.trim()) qs.set('q', applied.q.trim());
+      if (applied.court_id) qs.set('court_id', applied.court_id);
+      if (applied.year) qs.set('year', applied.year);
+      if (applied.case_type) qs.set('case_type', applied.case_type);
       const [archivesRes, courtsRes, casesRes] = await Promise.all([
-        api.archives(),
+        api.archives(qs.toString() ? `?${qs.toString()}` : ''),
         api.courts(),
         api.cases('?status=closed&limit=200').catch(() => ({ cases: [] as CourtCase[], total: 0, hiddenConfidentialCount: 0 })),
       ]);
@@ -79,13 +86,24 @@ export default function ArchivesPage() {
     } finally {
       setLoading(false);
     }
-  };
+  }, [filters, t]);
 
   useEffect(() => {
-    void load();
+    void load(filters);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const canCreate = can('archives:create');
+
+  const verifyDoc = async (docId: string) => {
+    try {
+      const res = await api.verifyDocument(docId);
+      setDocVerify((prev) => ({ ...prev, [docId]: res.valid ? 'valid' : 'invalid' }));
+      toast.push(res.valid ? 'success' : 'error', res.valid ? t('integrityValid') : t('integrityInvalid'));
+    } catch (e) {
+      toast.push('error', e instanceof Error ? e.message : t('errorOccurred'));
+    }
+  };
 
   const openDetail = async (id: string) => {
     setVerified(null);
@@ -191,6 +209,66 @@ export default function ArchivesPage() {
           : 'Confidential archives are excluded from this list unless you are privileged for them. Document integrity is verified with SHA-256.'}
       </AlertBox>
 
+      <Card className="mt-4 p-4">
+        <p className="mb-2 flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-slate-600">
+          <Search className="h-4 w-4" /> {t('archiveSearchTitle')}
+        </p>
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void load();
+          }}
+          className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5"
+        >
+          <TextInput
+            placeholder={`${t('searchCaseNumber')} / ${t('searchParty')}`}
+            value={filters.q}
+            onChange={(e) => setFilters({ ...filters, q: e.target.value })}
+            aria-label={t('searchCaseNumber')}
+          />
+          <SelectInput value={filters.court_id} onChange={(e) => setFilters({ ...filters, court_id: e.target.value })} aria-label={t('court')}>
+            <option value="">{t('allCourts')}</option>
+            {courts.map((c) => (
+              <option key={c.id} value={c.id}>
+                {pick(c.name_so, c.name_en)}
+              </option>
+            ))}
+          </SelectInput>
+          <TextInput
+            type="number"
+            min={1900}
+            max={2100}
+            placeholder={t('searchYear')}
+            value={filters.year}
+            onChange={(e) => setFilters({ ...filters, year: e.target.value })}
+            aria-label={t('searchYear')}
+          />
+          <SelectInput value={filters.case_type} onChange={(e) => setFilters({ ...filters, case_type: e.target.value })} aria-label={t('searchCaseType')}>
+            <option value="">{t('allTypes')}</option>
+            {['civil', 'criminal', 'family', 'land_property', 'commercial', 'administrative', 'personal_status'].map((c) => (
+              <option key={c} value={c}>
+                {enumLabel('caseType', c)}
+              </option>
+            ))}
+          </SelectInput>
+          <div className="flex gap-2">
+            <GhostButton type="submit">
+              <Search className="h-4 w-4" /> {t('search')}
+            </GhostButton>
+            <GhostButton
+              type="button"
+              onClick={() => {
+                const cleared = { q: '', court_id: '', year: '', case_type: '' };
+                setFilters(cleared);
+                void load(cleared);
+              }}
+            >
+              <RefreshCw className="h-4 w-4" /> {t('refresh')}
+            </GhostButton>
+          </div>
+        </form>
+      </Card>
+
       {error && (
         <div className="mt-4">
           <AlertBox kind="error">{error}</AlertBox>
@@ -211,6 +289,7 @@ export default function ArchivesPage() {
                   <th className="px-4 py-3 text-xs font-semibold uppercase tracking-wide">{t('volumeBox')} / {t('shelfLocation')}</th>
                   <th className="px-4 py-3 text-xs font-semibold uppercase tracking-wide">{t('confidentiality')}</th>
                   <th className="px-4 py-3 text-xs font-semibold uppercase tracking-wide">{t('retentionPeriod')} / {t('digitizationStatus')}</th>
+                  <th className="px-4 py-3 text-xs font-semibold uppercase tracking-wide">{t('integrityInfo')}</th>
                   <th className="px-4 py-3 text-right text-xs font-semibold uppercase tracking-wide">{t('actions')}</th>
                 </tr>
               </thead>
@@ -237,16 +316,28 @@ export default function ArchivesPage() {
                       {enumLabel('retention', a.retention_period)}
                       <span className="block text-slate-400">{enumLabel('digitization', a.digitization_status)}</span>
                     </td>
+                    <td className="px-4 py-3">
+                      {a.integrity_sha256 ? (
+                        <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700">
+                          <ShieldCheck className="h-3.5 w-3.5" /> {t('integrityRecorded')}
+                        </span>
+                      ) : (
+                        <span className="text-[11px] text-slate-500">{t('integrityMissing')}</span>
+                      )}
+                      <span className="mt-0.5 block break-all font-mono text-[10px] text-slate-400">
+                        {a.integrity_sha256 ? `${a.integrity_sha256.slice(0, 20)}…` : '—'}
+                      </span>
+                    </td>
                     <td className="px-4 py-3 text-right">
                       <GhostButton type="button" onClick={() => void openDetail(a.id)}>
-                        <Eye className="h-4 w-4" /> {t('viewDetails')}
+                        <Eye className="h-4 w-4" /> {t('viewArchive')}
                       </GhostButton>
                     </td>
                   </tr>
                 ))}
               </tbody>
             </table>
-            {archives.length === 0 && <p className="px-4 py-10 text-center text-sm text-slate-500">{t('noRecords')}</p>}
+            {archives.length === 0 && <p className="px-4 py-10 text-center text-sm text-slate-500">{t('noArchivesMatch')}</p>}
           </div>
         </Card>
       )}
@@ -362,6 +453,12 @@ export default function ArchivesPage() {
               <DetailRow label={t('caseNumber')}>{detail.archive.original_case_number}</DetailRow>
               <DetailRow label={t('court')}>{pick(detail.archive.court_name_so, detail.archive.court_name_en)}</DetailRow>
               <DetailRow label={t('district')}>{detail.archive.district} · {detail.archive.archive_year}</DetailRow>
+              <DetailRow label={t('caseType')}>{detail.archive.case_type ? enumLabel('caseType', detail.archive.case_type) : '—'}</DetailRow>
+              <DetailRow label={t('tabParties')}>
+                {detail.archive.claimant_demo && detail.archive.respondent_demo
+                  ? `${detail.archive.claimant_demo} · ${detail.archive.respondent_demo}`
+                  : t('confidentialArchiveRestricted')}
+              </DetailRow>
               <DetailRow label={t('volumeBox')}>{detail.archive.volume_box_ref}</DetailRow>
               <DetailRow label={t('shelfLocation')}>{detail.archive.shelf_location}</DetailRow>
               <DetailRow label={t('confidentiality')}>
@@ -407,6 +504,16 @@ export default function ArchivesPage() {
                           {doc.original_filename} · {formatDateOnly(doc.created_at)} · SHA-256 {doc.sha256_hash.slice(0, 16)}…
                         </p>
                       </div>
+                      {docVerify[doc.id] && (
+                        <span className={`text-[11px] font-semibold ${docVerify[doc.id] === 'valid' ? 'text-emerald-700' : 'text-red-700'}`}>
+                          {docVerify[doc.id] === 'valid' ? t('integrityMatch') : t('integrityMismatch')}
+                        </span>
+                      )}
+                      {can('documents:verify_integrity') && (
+                        <GhostButton type="button" onClick={() => void verifyDoc(doc.id)}>
+                          <ShieldCheck className="h-4 w-4" /> {t('verifyIntegrity')}
+                        </GhostButton>
+                      )}
                       <GhostButton
                         type="button"
                         onClick={async () => {

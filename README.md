@@ -16,7 +16,7 @@ Requirements: Node.js 22+, npm. (No system PostgreSQL needed — an embedded Pos
 npm install
 npm run build     # shared → client → server
 npm start         # unified production server on http://0.0.0.0:3000
-npm test          # automated RBAC/security integration suite (32 checks)
+npm test          # automated RBAC/security/workflow integration suite (78 checks)
 ```
 
 Open the printed URL, sign in with a DEMO account (below). First boot creates the UTF-8 PostgreSQL cluster in `data/pgdata`, applies migrations, and seeds Sool Region DEMO DATA.
@@ -53,31 +53,36 @@ Development mode (optional): `npm run dev` (API with watch) + `npm run dev -w cl
 
 ## 2. Database structure
 
-PostgreSQL 16.16, UTF-8, 13 tables (see `docs/architecture.md` §4 for columns/constraints):
+PostgreSQL 16.16, UTF-8, 19 tables (see `docs/architecture.md` §4 for columns/constraints):
 
-`courts` (incl. external `SC-NAT-EXT` Supreme Court, `controlled_by_regional_admin=false`) · `users` · `user_sessions` · `cases` · `case_confidential_access` · `case_documents` · `hearings` · `judgments` · `appeals` · `supreme_court_referrals` · `digital_archives` · `audit_logs` (hash-chained) · `system_settings` · `backup_records`
+`courts` (incl. external `SC-NAT-EXT` Supreme Court, `controlled_by_regional_admin=false`) · `users` · `user_sessions` · `cases` · `case_confidential_access` · `case_documents` · `hearings` · `judgments` · `appeals` · `supreme_court_referrals` · `digital_archives` · `audit_logs` (hash-chained) · `system_settings` · `backup_records` · and the workflow tables added by migration `002_workflow_modules`: `case_reviews`, `case_assignments`, `case_closures`, `appeal_transfers`, `judgment_revisions`, `case_workflow_events` (additive only — no existing table or row was replaced)
 
 Court tiers: District Courts (Laas Caanood, Taleex, Xudun, Caynaba) → Sool Regional Court → Sool Court of Appeal → National Supreme Court (external tracking only). Appeal hierarchy and the Supreme-Court jurisdiction boundary are enforced in both DB constraints and the API.
 
 ## 3. Implemented features
 
-All 12 pages are fully functional against PostgreSQL (no placeholders):
+All 13 pages plus the three new workflow workspaces are fully functional against PostgreSQL (no placeholders, no decorative buttons):
 
 1. **Login** — lockout after 5 failures, audited attempts, one-click DEMO account autofill, real DB health indicator.
 2. **Dashboard** — Total/Active/Closed cases, Upcoming hearings, Recent judgments, Pending appeals (+ referrals/archives), court-tier & category charts, panels, DEMO-labelled; confidential cases excluded per-user with a hidden-count notice.
 3. **Courts** — registry with live case/staff counts, create/edit local courts; Supreme Court shown read-only with referral tracking tab.
 4. **Users** — create/edit/suspend accounts, role assignment, court assignment, clearance management (privilege-guarded).
-5. **Cases** — register, filter/search, detail view, redaction/hiding by confidentiality, document upload/download/verify (SHA-256), explicit confidential-access grants & revocation.
-6. **Hearings** — schedule with server-side courtroom conflict detection (409), procedural minutes (explicitly non-judicial).
-7. **Judgments** — record (judicial officers only, declaration required) → draft → approve & issue; admin/clerk attempts denied + audited.
-8. **Appeals** — file against approved judgments with hierarchy validation, adjudicate (upheld/modified/remanded…).
+5. **Cases** — register, server-side filter/search, list → tabbed case workspace, redaction/hiding by confidentiality, document upload/download/verify (SHA-256), explicit confidential-access grants & revocation.
+6. **Hearings** — upcoming/past calendars, live debounced conflict preview (courtroom + judge), schedule form with date/time/duration validation, 409 conflict payloads, attendance/outcome recording, mandatory adjournment reason, authorized next-hearing creation (conflict-checked), procedural minutes (explicitly non-judicial).
+7. **Judgments** — record (judicial officers only, declaration required) → draft → documented revision (append-only revision history) → approve & issue; chief-only approval for appellate-tier judgments; author/presiding rule for judges; admin/clerk approval attempts denied + audited.
+8. **Appeals** — register against approved judgments with client + server hierarchy validation (same/lower tier and Supreme Court targets rejected), adjudicate (upheld/modified/remanded…), authorized upward transfer with retained transfer history.
 9. **Supreme Court referrals** — prepare authorized referrals; update **external tracking only** (origin immutable).
-10. **Digital archives** — register volumes, transfer closed cases, upload scans, verify integrity.
+10. **Digital archives** — register volumes, transfer closed cases, upload scans, server-side search by case number/party/court/year/case type, integrity status + per-document SHA-256 verification, confidential archives excluded from non-privileged lists.
 11. **Reports** — filterable totals, resolution rate, by-court/category/status, case aging, CSV export (audited).
 12. **Audit logs** — filterable, expandable details + hashes, one-click **SHA-256 chain verification** (admin/chief only).
 13. **Settings** — language (SO default), legal notices, security policy, backup creation + storage architecture, my account + full permission matrix, password change.
 
-Cross-cutting: bilingual SOM/ENG UI, audited denials, session revocation, CSRF origin guard, Helmet CSP, confidentiality default-deny.
+14. **Registrar review workspace** (`/review`) — awaiting/returned queues, document + review-history inspection, accept, return-for-correction with a mandatory written reason, confirmation before the sensitive action.
+15. **Judicial assignment workspace** (`/assignments`) — accepted cases awaiting a judge, eligible judges limited to the case's own court, reassignment with a mandatory reason, complete assignment history.
+16. **Case detail workspace** (`/cases/:id`) — Overview, Parties, Documents, Hearings, Judgments, Appeals, Timeline and History tabs with a clear current status, plus judicial case closure (bilingual reason, closure history, closed cases immutable).
+17. **Dashboard action queues** — role-specific pending-task tiles (registrar review, returned cases, assignment backlog, judgments awaiting approval, hearings needing minutes, closed-but-not-archived) that deep-link into each workflow module.
+
+Cross-cutting: bilingual SOM/ENG UI (Somali default), audited denials, session revocation, CSRF origin guard, Helmet CSP, confidentiality default-deny, confirmation dialogs before sensitive judicial actions, loading/error states, responsive desktop/tablet layouts.
 
 ## 4. Features still incomplete / production roadmap
 
@@ -105,7 +110,9 @@ Cross-cutting: bilingual SOM/ENG UI, audited denials, session revocation, CSRF o
 ```bash
 npm test
 ```
-Boots real PostgreSQL + API and runs 32 checks: health, login/lockout, session revocation, clerk denied sealed case (403 + list exclusion) vs judge access, admin/clerk judgment denial, judge record→approve, courtroom conflict (409), appeal hierarchy (400), Supreme Court creation denial (403), chief-only referrals, document upload/SHA-256/download + confidential-download denial, reports, settings/backup authorization, audit-chain verification, logout revocation.
+Boots real PostgreSQL + API and runs 78 checks: health, login/lockout, session revocation, clerk denied sealed case (403 + list exclusion) vs judge access, admin/clerk judgment denial, judge record→revise→approve, courtroom/judge conflict (409) + conflict lookup, appeal hierarchy (400), Supreme Court creation denial (403), chief-only referrals, document upload/SHA-256/download + confidential-download denial, registrar review accept/return (+ mandatory reason, duplicate-accept 409, review history), judicial assignment (court-scope 400, duplicate 409, history), case closure (judicial-only 403, bilingual reason 400, duplicate 409, closed-case immutability 409), case workspace timeline aggregation, hearing attendance/adjournment rules + authorized next hearing, judgment revision history + approval scoping, appeal transfer hierarchy + history, archive search filters + confidential filtering, dashboard task queues, reports, settings/backup authorization, audit-chain verification, logout revocation.
+
+Frontend checks: `npx tsc -p client/tsconfig.json --noEmit` and `npm run build -w client` are clean; every button/form on the new pages calls an endpoint exercised by the suite above (no client-side-only actions). Browser automation is not available in this sandbox, so UI behaviour was verified by type-check/build + the API contract rather than pixel-level automation.
 
 **Manual smoke script:**
 1. Sign in as `clerk.demo` → Cases: sealed case `RCMS/RC/2026/0202` is absent; Dashboard shows hidden-count notice.

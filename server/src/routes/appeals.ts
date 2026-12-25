@@ -1,15 +1,16 @@
 import { Router, type Request, type Response, type NextFunction } from 'express';
 import { z } from 'zod';
-import { courtLevelRank } from '@rcms/shared';
+import { courtLevelRank, isJudicialOfficerRole } from '@rcms/shared';
 import { requireAuth, requirePermission, denyAndAudit } from '../middleware/auth.js';
 import { getPool } from '../db/postgres.js';
 import { recordAuditEvent } from '../security/audit.js';
 import { dateOnly, getActiveGrantCaseIds, isConfidentialHidden, isPrivilegedForCase } from '../security/guards.js';
+import { actorFrom, recordCaseEvent } from '../services/caseWorkflow.js';
 
 export const appealsRouter = Router();
 appealsRouter.use(requireAuth);
 
-const APPEAL_SELECT = `
+export const APPEAL_SELECT = `
   SELECT a.*,
     cs.case_number AS original_case_number, cs.title_so AS original_case_title_so, cs.title_en AS original_case_title_en,
     cs.confidentiality_level AS case_confidentiality, cs.assigned_judge_id AS case_assigned_judge_id,
@@ -25,7 +26,7 @@ const APPEAL_SELECT = `
   LEFT JOIN users aj ON aj.id = a.assigned_judge_id
 `;
 
-function ctxFromAppealRow(row: Record<string, unknown>) {
+export function ctxFromAppealRow(row: Record<string, unknown>) {
   return {
     confidentiality_level: String(row.case_confidentiality),
     assigned_judge_id: (row.case_assigned_judge_id as string | null) ?? (row.assigned_judge_id as string | null) ?? null,
@@ -41,7 +42,7 @@ function appellatePrivileged(req: Request, row: Record<string, unknown>, grants:
   return false;
 }
 
-function mapAppeal(row: Record<string, unknown>, privileged: boolean) {
+export function mapAppeal(row: Record<string, unknown>, privileged: boolean) {
   const restricted = row.case_confidentiality && row.case_confidentiality !== 'public_record' && !privileged;
   return {
     id: String(row.id),
@@ -222,6 +223,14 @@ appealsRouter.post('/', requirePermission('appeals:file'), async (req: Request, 
       outcome: 'SUCCESS',
       details: { appealNumber, originalCaseNumber: kase.case_number, fromCourt: originating.code, toCourt: appellate.code },
       req,
+    });
+    await recordCaseEvent({
+      caseId: kase.id,
+      eventType: 'appeal',
+      actor: actorFrom(req.user!),
+      summarySo: `Racfaan la diiwaangeliyay (${appealNumber})`,
+      summaryEn: `Appeal filed (${appealNumber})`,
+      details: { appeal_number: appealNumber, appellate_court: appellate.name_en, status: 'filed_pending_review' },
     });
     res.status(201).json({ appeal });
   } catch (err) {
@@ -477,6 +486,199 @@ appealsRouter.patch('/supreme-referrals/:id', requirePermission('appeals:update_
       req,
     });
     res.json({ referral });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/* ================================================================== *
+ * MODULE 5 — APPEAL RECEIVING-COURT TRANSFERS (hierarchy validated)
+ * ================================================================== */
+
+const TRANSFER_SELECT = `
+  SELECT t.*,
+    fc.name_so AS from_court_name_so, fc.name_en AS from_court_name_en,
+    tc.name_so AS to_court_name_so, tc.name_en AS to_court_name_en,
+    u.full_name_so AS transferred_by_name_so, u.full_name_en AS transferred_by_name_en
+  FROM appeal_transfers t
+  JOIN courts fc ON fc.id = t.from_court_id
+  JOIN courts tc ON tc.id = t.to_court_id
+  JOIN users u ON u.id = t.transferred_by_id
+`;
+
+function mapTransfer(row: Record<string, unknown>) {
+  return {
+    id: String(row.id),
+    appeal_id: String(row.appeal_id),
+    from_court_id: String(row.from_court_id),
+    from_court_name_so: String(row.from_court_name_so),
+    from_court_name_en: String(row.from_court_name_en),
+    to_court_id: String(row.to_court_id),
+    to_court_name_so: String(row.to_court_name_so),
+    to_court_name_en: String(row.to_court_name_en),
+    transferred_by_id: String(row.transferred_by_id),
+    transferred_by_name_so: String(row.transferred_by_name_so),
+    transferred_by_name_en: String(row.transferred_by_name_en),
+    reason: String(row.reason),
+    transferred_at: new Date(row.transferred_at as string).toISOString(),
+    is_demo_data: Boolean(row.is_demo_data),
+  };
+}
+
+/** GET /appeals/:id/transfers — receiving-court transfer history. */
+appealsRouter.get('/:id/transfers', requirePermission('appeals:view'), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const pool = getPool();
+    const appealRes = await pool.query(`${APPEAL_SELECT} WHERE a.id = $1`, [req.params.id]);
+    if (appealRes.rows.length === 0) {
+      res.status(404).json({ error: 'NOT_FOUND', message: 'Appeal not found.' });
+      return;
+    }
+    const row = appealRes.rows[0];
+    const grants = await getActiveGrantCaseIds(req.user!.id);
+    if (isConfidentialHidden(req.user!, ctxFromAppealRow(row), grants)) {
+      await denyAndAudit(req, res, {
+        action: 'APPEAL_TRANSFER_HISTORY_DENIED',
+        entityType: 'appeal',
+        entityId: req.params.id,
+        reason: 'This appeal belongs to a confidential case sealed from your account.',
+      });
+      return;
+    }
+    const transfers = await pool.query(`${TRANSFER_SELECT} WHERE t.appeal_id = $1 ORDER BY t.transferred_at ASC`, [req.params.id]);
+    res.json({ transfers: transfers.rows.map(mapTransfer) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const transferSchema = z.object({
+  to_court_id: z.string().uuid(),
+  reason: z.string().min(10).max(3000),
+});
+
+/** POST /appeals/:id/transfer — escalate an appeal to a higher regional court. */
+appealsRouter.post('/:id/transfer', requirePermission('appeals:adjudicate'), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    if (!isJudicialOfficerRole(req.user!.role)) {
+      await denyAndAudit(req, res, {
+        action: 'APPEAL_TRANSFER_DENIED',
+        entityType: 'appeal',
+        entityId: req.params.id,
+        reason: 'Only an authorized judicial officer may authorise an appeal transfer.',
+      });
+      return;
+    }
+    const parsed = transferSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'VALIDATION_ERROR',
+        message: 'A receiving court and a written transfer reason (at least 10 characters) are required.',
+        details: parsed.error.issues,
+      });
+      return;
+    }
+    const pool = getPool();
+    const appealRes = await pool.query(`${APPEAL_SELECT} WHERE a.id = $1`, [req.params.id]);
+    if (appealRes.rows.length === 0) {
+      res.status(404).json({ error: 'NOT_FOUND', message: 'Appeal not found.' });
+      return;
+    }
+    const row = appealRes.rows[0];
+    const grants = await getActiveGrantCaseIds(req.user!.id);
+    if (isConfidentialHidden(req.user!, ctxFromAppealRow(row), grants)) {
+      await denyAndAudit(req, res, {
+        action: 'APPEAL_TRANSFER_DENIED',
+        entityType: 'appeal',
+        entityId: req.params.id,
+        reason: 'This appeal belongs to a confidential case sealed from your account.',
+      });
+      return;
+    }
+    if (String(row.status).startsWith('decided_') || row.status === 'withdrawn') {
+      res.status(409).json({ error: 'APPEAL_DECIDED', message: 'A decided or withdrawn appeal cannot be transferred.' });
+      return;
+    }
+    if (String(parsed.data.to_court_id) === String(row.appellate_court_id)) {
+      res.status(400).json({ error: 'VALIDATION_ERROR', message: 'The appeal is already before the selected court.' });
+      return;
+    }
+    const courtRes = await pool.query('SELECT * FROM courts WHERE id = $1', [parsed.data.to_court_id]);
+    if (courtRes.rows.length === 0) {
+      res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Receiving court does not exist.' });
+      return;
+    }
+    const target = courtRes.rows[0];
+    if (target.court_level === 'supreme_court_external' || target.jurisdiction_scope === 'national_external') {
+      res.status(400).json({
+        error: 'SUPREME_COURT_RESTRICTION',
+        message: 'Appeals cannot be transferred to the external National Supreme Court in this regional system. Use the authorized Supreme Court referral workflow.',
+      });
+      return;
+    }
+    if (!target.controlled_by_regional_admin) {
+      res.status(400).json({ error: 'VALIDATION_ERROR', message: 'The receiving court is not administered by the regional judiciary.' });
+      return;
+    }
+    const targetRank = courtLevelRank(String(target.court_level));
+    const currentRank = courtLevelRank(String(row.appellate_level));
+    const originRank = courtLevelRank(String(row.originating_level));
+    if (targetRank <= originRank) {
+      res.status(400).json({
+        error: 'INVALID_HIERARCHY',
+        message: 'The receiving court must rank above the originating court.',
+      });
+      return;
+    }
+    if (targetRank < currentRank) {
+      res.status(400).json({
+        error: 'INVALID_HIERARCHY',
+        message: 'An appeal cannot be transferred down to a lower court tier.',
+      });
+      return;
+    }
+    const inserted = await pool.query(
+      `INSERT INTO appeal_transfers (appeal_id, from_court_id, to_court_id, transferred_by_id, reason, is_demo_data)
+       VALUES ($1,$2,$3,$4,$5,TRUE) RETURNING id`,
+      [row.id, row.appellate_court_id, parsed.data.to_court_id, req.user!.id, parsed.data.reason.trim()]
+    );
+    await pool.query('UPDATE appeals SET appellate_court_id = $1, updated_at = NOW() WHERE id = $2', [
+      parsed.data.to_court_id,
+      row.id,
+    ]);
+    const transfers = await pool.query(`${TRANSFER_SELECT} WHERE t.id = $1`, [inserted.rows[0].id]);
+    const transfer = mapTransfer(transfers.rows[0]);
+    await recordAuditEvent({
+      actorId: req.user!.id,
+      actorUsername: req.user!.username,
+      actorRole: req.user!.role,
+      action: 'APPEAL_TRANSFERRED',
+      entityType: 'appeal',
+      entityId: String(row.id),
+      outcome: 'SUCCESS',
+      details: {
+        appealNumber: row.appeal_number,
+        fromCourt: transfer.from_court_name_en,
+        toCourt: transfer.to_court_name_en,
+        reason: transfer.reason,
+      },
+      req,
+    });
+    await recordCaseEvent({
+      caseId: String(row.original_case_id),
+      eventType: 'appeal_transfer',
+      actor: actorFrom(req.user!),
+      summarySo: `Racfaan loo gudbiyay ${transfer.to_court_name_so}`,
+      summaryEn: `Appeal transferred to ${transfer.to_court_name_en}`,
+      details: {
+        appeal_number: row.appeal_number,
+        from_court: transfer.from_court_name_en,
+        to_court: transfer.to_court_name_en,
+        reason: transfer.reason,
+      },
+    });
+    const refreshed = await pool.query(`${APPEAL_SELECT} WHERE a.id = $1`, [row.id]);
+    res.status(201).json({ transfer, appeal: mapAppeal(refreshed.rows[0], true) });
   } catch (err) {
     next(err);
   }

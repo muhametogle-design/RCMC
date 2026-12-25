@@ -5,11 +5,12 @@ import { requireAuth, requirePermission, denyAndAudit } from '../middleware/auth
 import { getPool } from '../db/postgres.js';
 import { recordAuditEvent } from '../security/audit.js';
 import { getActiveGrantCaseIds, isConfidentialHidden, isPrivilegedForCase } from '../security/guards.js';
+import { REVISION_SELECT, actorFrom, mapRevision, recordCaseEvent, requiresChiefJusticeApproval } from '../services/caseWorkflow.js';
 
 export const judgmentsRouter = Router();
 judgmentsRouter.use(requireAuth);
 
-const JUDGMENT_SELECT = `
+export const JUDGMENT_SELECT = `
   SELECT j.*,
     cs.case_number, cs.title_so AS case_title_so, cs.title_en AS case_title_en,
     cs.confidentiality_level AS case_confidentiality, cs.assigned_judge_id AS case_assigned_judge_id,
@@ -25,7 +26,7 @@ const JUDGMENT_SELECT = `
   LEFT JOIN users ab ON ab.id = j.approved_by_id
 `;
 
-function mapJudgment(row: Record<string, unknown>, privileged: boolean) {
+export function mapJudgment(row: Record<string, unknown>, privileged: boolean) {
   const restricted = row.case_confidentiality && row.case_confidentiality !== 'public_record' && !privileged;
   return {
     id: String(row.id),
@@ -60,7 +61,7 @@ function mapJudgment(row: Record<string, unknown>, privileged: boolean) {
   };
 }
 
-function ctxFromRow(row: Record<string, unknown>) {
+export function ctxFromRow(row: Record<string, unknown>) {
   return {
     confidentiality_level: String(row.case_confidentiality),
     assigned_judge_id: (row.case_assigned_judge_id as string | null) ?? null,
@@ -203,6 +204,14 @@ judgmentsRouter.post('/', requirePermission('judgments:record'), async (req: Req
       details: { judgmentNumber, caseNumber: kase.case_number, judicialDeclaration: true },
       req,
     });
+    await recordCaseEvent({
+      caseId: String(kase.id),
+      eventType: 'judgment',
+      actor: actorFrom(req.user!),
+      summarySo: `Go'aan la diiwaangeliyay (${judgmentNumber})`,
+      summaryEn: `Judgment recorded (${judgmentNumber})`,
+      details: { judgment_number: judgmentNumber, judgment_type: d.judgment_type, status: 'draft_pending_signature' },
+    });
     res.status(201).json({ judgment });
   } catch (err) {
     next(err);
@@ -242,6 +251,32 @@ judgmentsRouter.post('/:id/approve', requirePermission('judgments:approve'), asy
       res.status(409).json({ error: 'CONFLICT', message: `Judgment is already ${existing.status} and cannot be approved again.` });
       return;
     }
+    // Court approval policy: appellate-tier judgments need the Chief Justice, and a
+    // Judge may only approve a determination they presided over or recorded.
+    const courtLevelRes = await pool.query('SELECT court_level FROM courts WHERE id = $1', [existing.court_id]);
+    const courtLevel = String(courtLevelRes.rows[0]?.court_level ?? '');
+    if (requiresChiefJusticeApproval(courtLevel) && req.user!.role !== 'chief_justice') {
+      await denyAndAudit(req, res, {
+        action: 'JUDGMENT_APPROVE_DENIED',
+        entityType: 'judgment',
+        entityId: String(existing.id),
+        reason: `Court policy: judgments of the ${courtLevel} may only be approved and issued by the Chief Justice.`,
+        details: { courtLevel, judgmentNumber: existing.judgment_number },
+      });
+      return;
+    }
+    const isPresidingJudge = String(existing.presiding_judge_id) === req.user!.id;
+    const isRecorder = String(existing.recorded_by_id) === req.user!.id;
+    if (req.user!.role !== 'chief_justice' && !isPresidingJudge && !isRecorder) {
+      await denyAndAudit(req, res, {
+        action: 'JUDGMENT_APPROVE_DENIED',
+        entityType: 'judgment',
+        entityId: String(existing.id),
+        reason: 'Court policy: a Judge may only approve a judgment they presided over or recorded. The Chief Justice may approve any judgment.',
+        details: { judgmentNumber: existing.judgment_number },
+      });
+      return;
+    }
     const updated = await pool.query(
       `UPDATE judgments SET status = 'approved_issued', approved_by_id = $1, approved_at = NOW(), updated_at = NOW()
        WHERE id = $2 RETURNING id`,
@@ -265,7 +300,210 @@ judgmentsRouter.post('/:id/approve', requirePermission('judgments:approve'), asy
       details: { judgmentNumber: judgment.judgment_number, caseNumber: existing.case_number },
       req,
     });
+    await recordCaseEvent({
+      caseId: String(existing.case_id),
+      eventType: 'judgment_approval',
+      actor: actorFrom(req.user!),
+      summarySo: `Go'aan la ansixiyay (${judgment.judgment_number})`,
+      summaryEn: `Judgment approved (${judgment.judgment_number})`,
+      details: { judgment_number: judgment.judgment_number, status: judgment.status },
+    });
     res.json({ judgment });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/* ================================================================== *
+ * MODULE 4 — JUDGMENT DRAFTING, REVISION & APPROVAL HISTORY
+ * ================================================================== */
+
+const reviseSchema = z.object({
+  notes: z.string().min(10).max(4000),
+  judgment_type: z.enum(['final_judgment', 'interlocutory_order', 'consent_decree', 'dismissal', 'appellate_ruling']).optional(),
+  title_so: z.string().min(3).max(400).optional(),
+  title_en: z.string().min(3).max(400).optional(),
+  legal_basis_so: z.string().min(3).max(4000).optional(),
+  legal_basis_en: z.string().min(3).max(4000).optional(),
+  operative_text_so: z.string().min(3).max(12000).optional(),
+  operative_text_en: z.string().min(3).max(12000).optional(),
+});
+
+/** PATCH /judgments/:id/revise — recorded revision (never a silent edit). */
+judgmentsRouter.patch('/:id/revise', requirePermission('judgments:record'), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    if (!isJudicialOfficerRole(req.user!.role)) {
+      await denyAndAudit(req, res, {
+        action: 'JUDGMENT_REVISE_DENIED',
+        entityType: 'judgment',
+        entityId: req.params.id,
+        reason: 'Only authorized judicial officers may revise a judgment.',
+      });
+      return;
+    }
+    const pool = getPool();
+    const existingRes = await pool.query(`${JUDGMENT_SELECT} WHERE j.id = $1`, [req.params.id]);
+    if (existingRes.rows.length === 0) {
+      res.status(404).json({ error: 'NOT_FOUND', message: 'Judgment not found.' });
+      return;
+    }
+    const existing = existingRes.rows[0];
+    const grants = await getActiveGrantCaseIds(req.user!.id);
+    if (isConfidentialHidden(req.user!, ctxFromRow(existing), grants)) {
+      await denyAndAudit(req, res, {
+        action: 'JUDGMENT_REVISE_DENIED',
+        entityType: 'judgment',
+        entityId: String(existing.id),
+        reason: 'This judgment belongs to a confidential case sealed from your account.',
+      });
+      return;
+    }
+    if (existing.status === 'sealed') {
+      res.status(409).json({ error: 'CONFLICT', message: 'Sealed judgments cannot be revised.' });
+      return;
+    }
+    const parsed = reviseSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'VALIDATION_ERROR',
+        message: 'A revision requires a written reason of at least 10 characters.',
+        details: parsed.error.issues,
+      });
+      return;
+    }
+    const isIssued = ['approved_issued', 'amended'].includes(String(existing.status));
+    const isAuthor = String(existing.recorded_by_id) === req.user!.id;
+    const isPresiding = String(existing.presiding_judge_id) === req.user!.id;
+    if (isIssued && req.user!.role !== 'chief_justice' && !isAuthor) {
+      await denyAndAudit(req, res, {
+        action: 'JUDGMENT_REVISE_DENIED',
+        entityType: 'judgment',
+        entityId: String(existing.id),
+        reason: 'An approved & issued judgment may only be revised by its author or the Chief Justice (recorded as an amendment).',
+      });
+      return;
+    }
+    if (!isIssued && req.user!.role !== 'chief_justice' && !isAuthor && !isPresiding) {
+      await denyAndAudit(req, res, {
+        action: 'JUDGMENT_REVISE_DENIED',
+        entityType: 'judgment',
+        entityId: String(existing.id),
+        reason: 'Only the judgment author, the presiding judge, or the Chief Justice may revise this draft.',
+      });
+      return;
+    }
+    const d = parsed.data;
+    const updates: string[] = [];
+    const values: unknown[] = [];
+    const push = (col: string, val: unknown) => {
+      values.push(val);
+      updates.push(`${col} = $${values.length}`);
+    };
+    for (const field of ['judgment_type', 'title_so', 'title_en', 'legal_basis_so', 'legal_basis_en', 'operative_text_so', 'operative_text_en'] as const) {
+      if (d[field] !== undefined) push(field, d[field]);
+    }
+    if (updates.length === 0) {
+      res.status(400).json({ error: 'VALIDATION_ERROR', message: 'No revised content was supplied.' });
+      return;
+    }
+    const newStatus = isIssued ? 'amended' : String(existing.status);
+    push('status', newStatus);
+    values.push(req.params.id);
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const seq = await client.query('SELECT COALESCE(MAX(revision_number), 0)::int AS n FROM judgment_revisions WHERE judgment_id = $1', [existing.id]);
+      const revisionNumber = Number(seq.rows[0].n) + 1;
+      const snapshot = {
+        judgment_type: existing.judgment_type,
+        title_so: existing.title_so,
+        title_en: existing.title_en,
+        legal_basis_so: existing.legal_basis_so,
+        legal_basis_en: existing.legal_basis_en,
+        operative_text_so: existing.operative_text_so,
+        operative_text_en: existing.operative_text_en,
+        status: existing.status,
+      };
+      await client.query(
+        `INSERT INTO judgment_revisions (judgment_id, revision_number, revised_by_id, previous_status, new_status, notes, content_snapshot, is_demo_data)
+         VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,TRUE)`,
+        [existing.id, revisionNumber, req.user!.id, existing.status, newStatus, d.notes.trim(), JSON.stringify(snapshot)]
+      );
+      await client.query(`UPDATE judgments SET ${updates.join(', ')}, updated_at = NOW() WHERE id = $${values.length}`, values);
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
+    const fetched = await pool.query(`${JUDGMENT_SELECT} WHERE j.id = $1`, [req.params.id]);
+    const judgment = mapJudgment(fetched.rows[0], true);
+    const revisionsRes = await pool.query(`${REVISION_SELECT} WHERE rv.judgment_id = $1 ORDER BY rv.revision_number DESC LIMIT 1`, [existing.id]);
+    await recordAuditEvent({
+      actorId: req.user!.id,
+      actorUsername: req.user!.username,
+      actorRole: req.user!.role,
+      action: 'JUDGMENT_REVISED',
+      entityType: 'judgment',
+      entityId: judgment.id,
+      outcome: 'SUCCESS',
+      details: { judgmentNumber: judgment.judgment_number, previousStatus: existing.status, newStatus, notes: d.notes.trim() },
+      req,
+    });
+    await recordCaseEvent({
+      caseId: String(existing.case_id),
+      eventType: 'judgment_revision',
+      actor: actorFrom(req.user!),
+      summarySo: `Sixitaan go'aan (${judgment.judgment_number})`,
+      summaryEn: `Judgment revised (${judgment.judgment_number})`,
+      details: { judgment_number: judgment.judgment_number, new_status: newStatus, notes: d.notes.trim() },
+    });
+    res.json({ judgment, revision: revisionsRes.rows[0] ? mapRevision(revisionsRes.rows[0]) : null });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/** GET /judgments/:id/revisions — author, approval and revision history. */
+judgmentsRouter.get('/:id/revisions', requirePermission('judgments:view'), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const pool = getPool();
+    const existingRes = await pool.query(`${JUDGMENT_SELECT} WHERE j.id = $1`, [req.params.id]);
+    if (existingRes.rows.length === 0) {
+      res.status(404).json({ error: 'NOT_FOUND', message: 'Judgment not found.' });
+      return;
+    }
+    const existing = existingRes.rows[0];
+    const grants = await getActiveGrantCaseIds(req.user!.id);
+    if (isConfidentialHidden(req.user!, ctxFromRow(existing), grants)) {
+      await denyAndAudit(req, res, {
+        action: 'JUDGMENT_HISTORY_DENIED',
+        entityType: 'judgment',
+        entityId: String(existing.id),
+        reason: 'This judgment belongs to a confidential case sealed from your account.',
+      });
+      return;
+    }
+    const revisions = await pool.query(`${REVISION_SELECT} WHERE rv.judgment_id = $1 ORDER BY rv.revision_number ASC`, [existing.id]);
+    const privileged = isPrivilegedForCase(req.user!, ctxFromRow(existing), grants);
+    res.json({
+      judgment: mapJudgment(existing, privileged),
+      revisions: revisions.rows.map(mapRevision),
+      author: {
+        id: String(existing.recorded_by_id),
+        name_so: existing.recorded_by_name ?? null,
+        name_en: existing.recorded_by_name ?? null,
+        recorded_at: existing.created_at ? new Date(existing.created_at as string).toISOString() : null,
+      },
+      approval: existing.approved_by_id
+        ? {
+            id: String(existing.approved_by_id),
+            name: existing.approved_by_name ?? null,
+            approved_at: existing.approved_at ? new Date(existing.approved_at as string).toISOString() : null,
+          }
+        : null,
+    });
   } catch (err) {
     next(err);
   }

@@ -2,7 +2,8 @@ node_modules/
 dist/
 data/
 .pgdata/
-storage/
+/storage/
+client/tsconfig.tsbuildinfo
 *.log
 .env
 .DS_Store

@@ -1,4 +1,5 @@
 import { getPool } from './postgres.js';
+import { runWorkflowMigrations } from './migrate-workflow.js';
 
 export async function runMigrations(): Promise<void> {
   const pool = getPool();
@@ -283,4 +284,8 @@ export async function runMigrations(): Promise<void> {
     INSERT INTO schema_migrations (name) VALUES ('001_initial_rcms_sool_schema')
     ON CONFLICT (name) DO NOTHING;
   `);
+
+  // 002 — additive workflow modules (registrar review, assignment, closure, appeals
+  // transfer, judgment revisions, timeline). Existing tables and data are untouched.
+  await runWorkflowMigrations();
 }

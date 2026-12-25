@@ -1,11 +1,27 @@
 import { Router, type Request, type Response, type NextFunction } from 'express';
 import { z } from 'zod';
-import { hasPermission, ROLE_DEFINITIONS } from '@rcms/shared';
+import { hasPermission, isJudicialOfficerRole, ROLE_DEFINITIONS } from '@rcms/shared';
 import { requireAuth, requirePermission, denyAndAudit } from '../middleware/auth.js';
 import { getPool } from '../db/postgres.js';
 import { recordAuditEvent } from '../security/audit.js';
 import { dateOnly, getActiveGrantCaseIds, isConfidentialHidden, isPrivilegedForCase, redactCaseIfNeeded } from '../security/guards.js';
 import { mapDocument } from './documents.js';
+import {
+  ASSIGNMENT_SELECT,
+  CLOSURE_SELECT,
+  REVIEW_SELECT,
+  actorFrom,
+  buildCaseTimeline,
+  canAssignJudges,
+  canReviewRegistrations,
+  mapAssignment,
+  mapClosure,
+  mapReview,
+  recordCaseEvent,
+} from '../services/caseWorkflow.js';
+import { HEARING_SELECT, mapHearing } from './hearings.js';
+import { JUDGMENT_SELECT, mapJudgment } from './judgments.js';
+import { APPEAL_SELECT, ctxFromAppealRow, mapAppeal } from './appeals.js';
 
 export const casesRouter = Router();
 casesRouter.use(requireAuth);
@@ -119,6 +135,552 @@ casesRouter.get('/', requirePermission('cases:view'), async (req: Request, res: 
       .filter((r: Record<string, unknown>) => !isConfidentialHidden(req.user!, r as never, grants))
       .map((r: Record<string, unknown>) => redactCaseIfNeeded(req.user!, mapCase(r) as unknown as Record<string, unknown>, grants));
     res.json({ cases, total: Number(totalRes.rows[0].count), hiddenConfidentialCount: hiddenCount });
+  } catch (err) {
+    next(err);
+  }
+});
+
+
+/* ================================================================== *
+ * MODULE 1 — REGISTRAR REVIEW
+ * ================================================================== */
+
+const REVIEW_QUEUE_SQL = `
+  SELECT cs.*,
+    c.name_so AS court_name_so, c.name_en AS court_name_en, c.code AS court_code,
+    j.full_name_so AS assigned_judge_name_so, j.full_name_en AS assigned_judge_name_en,
+    f.full_name_so AS submitted_by_name_so, f.full_name_en AS submitted_by_name_en, f.role AS submitted_by_role,
+    lr.id AS review_id, lr.decision AS review_decision, lr.reason AS review_reason, lr.notes AS review_notes,
+    lr.decided_at AS review_decided_at, lr.resulting_status AS review_resulting_status,
+    lr.decided_by_id AS review_decided_by_id,
+    ru.full_name_so AS review_decided_by_name_so, ru.full_name_en AS review_decided_by_name_en,
+    ru.role AS review_decided_by_role,
+    (SELECT COUNT(*)::int FROM case_reviews r2 WHERE r2.case_id = cs.id) AS review_count,
+    (SELECT COUNT(*)::int FROM case_documents d WHERE d.case_id = cs.id) AS documents_count
+  FROM cases cs
+  JOIN courts c ON c.id = cs.court_id
+  LEFT JOIN users j ON j.id = cs.assigned_judge_id
+  JOIN users f ON f.id = cs.filed_by_id
+  LEFT JOIN LATERAL (
+    SELECT r.* FROM case_reviews r WHERE r.case_id = cs.id ORDER BY r.decided_at DESC LIMIT 1
+  ) lr ON TRUE
+  LEFT JOIN users ru ON ru.id = lr.decided_by_id
+`;
+
+function latestReviewFromRow(row: Record<string, unknown>) {
+  if (!row.review_id) return null;
+  return mapReview({
+    id: row.review_id,
+    case_id: row.id,
+    decision: row.review_decision,
+    reason: row.review_reason,
+    notes: row.review_notes,
+    decided_by_id: row.review_decided_by_id,
+    decided_by_name_so: row.review_decided_by_name_so,
+    decided_by_name_en: row.review_decided_by_name_en,
+    decided_by_role: row.review_decided_by_role,
+    decided_at: row.review_decided_at,
+    resulting_status: row.review_resulting_status,
+    is_demo_data: row.is_demo_data,
+  });
+}
+
+/** GET /cases/review-queue — submitted cases awaiting registrar review. */
+casesRouter.get('/review-queue', requirePermission('cases:update'), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    if (!canReviewRegistrations(req.user!)) {
+      await denyAndAudit(req, res, {
+        action: 'REGISTRAR_REVIEW_QUEUE_DENIED',
+        entityType: 'case',
+        entityId: null,
+        reason: 'The registrar review queue is restricted to Court Clerks/Registrars, Court Administrators and the Chief Justice.',
+      });
+      return;
+    }
+    const pool = getPool();
+    const grants = await getActiveGrantCaseIds(req.user!.id);
+    const resDb = await pool.query(`${REVIEW_QUEUE_SQL} WHERE cs.status = 'registered' ORDER BY cs.filing_date ASC, cs.case_number ASC LIMIT 200`);
+    const items = resDb.rows
+      .filter((row: Record<string, unknown>) => !isConfidentialHidden(req.user!, row as never, grants))
+      .map((row: Record<string, unknown>) => {
+        const latest = latestReviewFromRow(row);
+        return {
+          case: redactCaseIfNeeded(req.user!, mapCase(row) as unknown as Record<string, unknown>, grants),
+          latest_review: latest,
+          review_count: Number(row.review_count ?? 0),
+          submitted_by_name_so: (row.submitted_by_name_so as string | null) ?? null,
+          submitted_by_name_en: (row.submitted_by_name_en as string | null) ?? null,
+          submitted_by_role: (row.submitted_by_role as string | null) ?? null,
+          documents_count: Number(row.documents_count ?? 0),
+        };
+      });
+    res.json({
+      items,
+      pendingCount: items.filter((i) => !i.latest_review).length,
+      returnedCount: items.filter((i) => i.latest_review?.decision === 'returned_for_correction').length,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const reviewDecisionSchema = z.object({
+  decision: z.enum(['accepted', 'returned_for_correction']),
+  reason: z.string().max(2000).optional(),
+  notes: z.string().max(2000).optional(),
+});
+
+/** POST /cases/:id/review — accept a submitted case or return it for correction. */
+casesRouter.post('/:id/review', requirePermission('cases:update'), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    if (!canReviewRegistrations(req.user!)) {
+      await denyAndAudit(req, res, {
+        action: 'CASE_REVIEW_DENIED',
+        entityType: 'case',
+        entityId: req.params.id,
+        reason: 'Only a Court Clerk/Registrar, Court Administrator or the Chief Justice may review submitted registrations.',
+      });
+      return;
+    }
+    const loaded = await loadVisibleCase(req, res, req.params.id);
+    if (!loaded) return;
+    const { row } = loaded;
+    if (String(row.status) !== 'registered') {
+      res.status(409).json({
+        error: 'ALREADY_REVIEWED',
+        message: 'This case has already been accepted and is no longer awaiting registrar review.',
+      });
+      return;
+    }
+    const parsed = reviewDecisionSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Invalid review decision.', details: parsed.error.issues });
+      return;
+    }
+    const decision = parsed.data.decision;
+    const reason = (parsed.data.reason ?? '').trim();
+    if (decision === 'returned_for_correction' && reason.length < 10) {
+      res.status(400).json({
+        error: 'REASON_REQUIRED',
+        message: 'Returning a case for correction requires a written reason of at least 10 characters.',
+      });
+      return;
+    }
+    const pool = getPool();
+    const resultingStatus = decision === 'accepted' ? 'active' : 'registered';
+    if (decision === 'accepted') {
+      await pool.query(`UPDATE cases SET status = 'active', updated_at = NOW() WHERE id = $1`, [row.id]);
+    }
+    const inserted = await pool.query(
+      `INSERT INTO case_reviews (case_id, decision, reason, notes, decided_by_id, resulting_status, is_demo_data)
+       VALUES ($1,$2,$3,$4,$5,$6,TRUE) RETURNING id`,
+      [row.id, decision, reason, parsed.data.notes?.trim() || null, req.user!.id, resultingStatus]
+    );
+    const reviewRes = await pool.query(`${REVIEW_SELECT} WHERE r.id = $1`, [inserted.rows[0].id]);
+    const review = mapReview(reviewRes.rows[0]);
+
+    await recordCaseEvent({
+      caseId: String(row.id),
+      eventType: 'review',
+      actor: actorFrom(req.user!),
+      summarySo: decision === 'accepted' ? 'Dib-u-eegista diiwaanka: kiiska waa la aqbalay' : 'Dib-u-eegista diiwaanka: kiiska waa loo celiyay sixitaan',
+      summaryEn: decision === 'accepted' ? 'Registrar review: case accepted' : 'Registrar review: returned for correction',
+      details: { decision, reason, resulting_status: resultingStatus },
+    });
+    await recordAuditEvent({
+      actorId: req.user!.id,
+      actorUsername: req.user!.username,
+      actorRole: req.user!.role,
+      action: decision === 'accepted' ? 'CASE_REVIEW_ACCEPTED' : 'CASE_REVIEW_RETURNED',
+      entityType: 'case',
+      entityId: String(row.id),
+      outcome: 'SUCCESS',
+      details: { caseNumber: row.case_number, decision, reason, resultingStatus },
+      req,
+    });
+    const fetched = await pool.query(`${CASE_SELECT} WHERE cs.id = $1`, [row.id]);
+    res.status(201).json({ review, case: mapCase(fetched.rows[0]) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/** GET /cases/:id/reviews — full registrar review history. */
+casesRouter.get('/:id/reviews', requirePermission('cases:view'), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const loaded = await loadVisibleCase(req, res, req.params.id);
+    if (!loaded) return;
+    const pool = getPool();
+    const resDb = await pool.query(`${REVIEW_SELECT} WHERE r.case_id = $1 ORDER BY r.decided_at DESC`, [req.params.id]);
+    res.json({ reviews: resDb.rows.map(mapReview) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/* ================================================================== *
+ * MODULE 2 — JUDICIAL ASSIGNMENT
+ * ================================================================== */
+
+const ASSIGNMENT_QUEUE_SQL = `
+  SELECT cs.*,
+    c.name_so AS court_name_so, c.name_en AS court_name_en, c.code AS court_code,
+    j.full_name_so AS assigned_judge_name_so, j.full_name_en AS assigned_judge_name_en,
+    (SELECT MAX(r.decided_at) FROM case_reviews r WHERE r.case_id = cs.id AND r.decision = 'accepted') AS accepted_at,
+    (SELECT COUNT(*)::int FROM case_assignments a WHERE a.case_id = cs.id) AS assignment_count
+  FROM cases cs
+  JOIN courts c ON c.id = cs.court_id
+  LEFT JOIN users j ON j.id = cs.assigned_judge_id
+`;
+
+/** GET /cases/assignment-queue — accepted cases awaiting assignment (+ eligible judges). */
+casesRouter.get('/assignment-queue', requirePermission('cases:update'), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    if (!canAssignJudges(req.user!)) {
+      await denyAndAudit(req, res, {
+        action: 'ASSIGNMENT_QUEUE_DENIED',
+        entityType: 'case',
+        entityId: null,
+        reason: 'Judicial assignment is restricted to Court Administrators and the Chief Justice.',
+      });
+      return;
+    }
+    const scope = req.query.scope === 'all' ? 'all' : 'pending';
+    const pool = getPool();
+    const grants = await getActiveGrantCaseIds(req.user!.id);
+    const pendingClause = scope === 'pending' ? 'AND cs.assigned_judge_id IS NULL' : '';
+    const resDb = await pool.query(
+      `${ASSIGNMENT_QUEUE_SQL}
+       WHERE cs.status IN ('active','scheduled','under_judgment') ${pendingClause}
+       ORDER BY cs.filing_date ASC, cs.case_number ASC LIMIT 300`
+    );
+    const items = resDb.rows
+      .filter((row: Record<string, unknown>) => !isConfidentialHidden(req.user!, row as never, grants))
+      .map((row: Record<string, unknown>) => ({
+        case: redactCaseIfNeeded(req.user!, mapCase(row) as unknown as Record<string, unknown>, grants),
+        accepted_at: row.accepted_at ? new Date(row.accepted_at as string).toISOString() : null,
+        assignment_count: Number(row.assignment_count ?? 0),
+      }));
+    const judgesRes = await pool.query(
+      `SELECT u.id, u.username, u.email, u.full_name_so, u.full_name_en, u.role, u.court_id,
+              u.confidential_clearance, u.status, u.last_login_at, u.is_demo_data,
+              c.name_so AS court_name_so, c.name_en AS court_name_en, c.code AS court_code
+       FROM users u LEFT JOIN courts c ON c.id = u.court_id
+       WHERE u.role IN ('judge','chief_justice') AND u.status = 'active'
+       ORDER BY u.full_name_en ASC`
+    );
+    res.json({
+      items,
+      scope,
+      judges: judgesRes.rows.map((row: Record<string, unknown>) => ({
+        id: String(row.id),
+        username: String(row.username),
+        email: String(row.email),
+        full_name_so: String(row.full_name_so),
+        full_name_en: String(row.full_name_en),
+        role: row.role,
+        court_id: row.court_id ? String(row.court_id) : null,
+        court_name_so: (row.court_name_so as string | null) ?? null,
+        court_name_en: (row.court_name_en as string | null) ?? null,
+        court_code: (row.court_code as string | null) ?? null,
+        confidential_clearance: Boolean(row.confidential_clearance),
+        status: row.status,
+        last_login_at: row.last_login_at ? new Date(row.last_login_at as string).toISOString() : null,
+        is_demo_data: Boolean(row.is_demo_data),
+      })),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const assignSchema = z.object({
+  judge_id: z.string().uuid(),
+  reason: z.string().max(2000).optional(),
+});
+
+/** POST /cases/:id/assign — assign or reassign the presiding judge. */
+casesRouter.post('/:id/assign', requirePermission('cases:update'), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    if (!canAssignJudges(req.user!)) {
+      await denyAndAudit(req, res, {
+        action: 'CASE_ASSIGN_DENIED',
+        entityType: 'case',
+        entityId: req.params.id,
+        reason: 'Only a Court Administrator or the Chief Justice may assign or reassign judicial officers.',
+      });
+      return;
+    }
+    const loaded = await loadVisibleCase(req, res, req.params.id);
+    if (!loaded) return;
+    const { row } = loaded;
+    if (['registered', 'closed', 'archived'].includes(String(row.status))) {
+      res.status(409).json({
+        error: 'NOT_ASSIGNABLE',
+        message: 'Only accepted cases that are still in progress can be assigned a judge.',
+      });
+      return;
+    }
+    const parsed = assignSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'VALIDATION_ERROR', message: 'A valid judge_id is required.', details: parsed.error.issues });
+      return;
+    }
+    const pool = getPool();
+    const judgeRes = await pool.query(
+      `SELECT u.id, u.role, u.status, u.court_id, u.full_name_en, c.code AS court_code
+       FROM users u LEFT JOIN courts c ON c.id = u.court_id WHERE u.id = $1`,
+      [parsed.data.judge_id]
+    );
+    if (judgeRes.rows.length === 0) {
+      res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Selected user does not exist.' });
+      return;
+    }
+    const judge = judgeRes.rows[0];
+    if (!['judge', 'chief_justice'].includes(String(judge.role))) {
+      res.status(400).json({ error: 'JUDGE_NOT_ELIGIBLE', message: 'The selected user is not an authorized judicial officer.' });
+      return;
+    }
+    if (String(judge.status) !== 'active') {
+      res.status(400).json({ error: 'JUDGE_NOT_ELIGIBLE', message: 'The selected judicial officer account is not active.' });
+      return;
+    }
+    if (!judge.court_id || String(judge.court_id) !== String(row.court_id)) {
+      res.status(400).json({
+        error: 'JUDGE_COURT_MISMATCH',
+        message: 'Judges may only be assigned to cases of their own court. The selected judge belongs to a different court.',
+      });
+      return;
+    }
+    const isReassignment = Boolean(row.assigned_judge_id);
+    if (isReassignment && String(row.assigned_judge_id) === parsed.data.judge_id) {
+      res.status(409).json({ error: 'ALREADY_ASSIGNED', message: 'This judge is already assigned to the case.' });
+      return;
+    }
+    const reason = (parsed.data.reason ?? '').trim();
+    if (isReassignment && reason.length < 10) {
+      res.status(400).json({
+        error: 'REASON_REQUIRED',
+        message: 'Reassigning a case requires a written reason of at least 10 characters.',
+      });
+      return;
+    }
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(
+        `UPDATE case_assignments SET ended_at = NOW() WHERE case_id = $1 AND ended_at IS NULL`,
+        [row.id]
+      );
+      const inserted = await client.query(
+        `INSERT INTO case_assignments (case_id, judge_id, assigned_by_id, assignment_type, reason, is_demo_data)
+         VALUES ($1,$2,$3,$4,$5,TRUE) RETURNING id`,
+        [row.id, parsed.data.judge_id, req.user!.id, isReassignment ? 'reassignment' : 'initial_assignment', reason || null]
+      );
+      await client.query('UPDATE cases SET assigned_judge_id = $1, updated_at = NOW() WHERE id = $2', [
+        parsed.data.judge_id,
+        row.id,
+      ]);
+      await client.query('COMMIT');
+      const assignmentRes = await pool.query(`${ASSIGNMENT_SELECT} WHERE a.id = $1`, [inserted.rows[0].id]);
+      const assignment = mapAssignment(assignmentRes.rows[0]);
+      await recordCaseEvent({
+        caseId: String(row.id),
+        eventType: 'assignment',
+        actor: actorFrom(req.user!),
+        summarySo: isReassignment ? 'Kiiska waxaa dib loo xilsaaray garsoore' : 'Kiiska waxaa loo xilsaaray garsoore',
+        summaryEn: isReassignment ? 'Case judge reassigned' : 'Case judge assigned',
+        details: { judge: judge.full_name_en, assignment_type: assignment.assignment_type, reason: reason || null },
+      });
+      await recordAuditEvent({
+        actorId: req.user!.id,
+        actorUsername: req.user!.username,
+        actorRole: req.user!.role,
+        action: isReassignment ? 'CASE_JUDGE_REASSIGNED' : 'CASE_JUDGE_ASSIGNED',
+        entityType: 'case',
+        entityId: String(row.id),
+        outcome: 'SUCCESS',
+        details: { caseNumber: row.case_number, judgeId: parsed.data.judge_id, judgeCode: judge.court_code, reason },
+        req,
+      });
+      const fetched = await pool.query(`${CASE_SELECT} WHERE cs.id = $1`, [row.id]);
+      res.status(201).json({ assignment, case: mapCase(fetched.rows[0]) });
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
+  } catch (err) {
+    next(err);
+  }
+});
+
+/** GET /cases/:id/assignments — judicial assignment history. */
+casesRouter.get('/:id/assignments', requirePermission('cases:view'), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const loaded = await loadVisibleCase(req, res, req.params.id);
+    if (!loaded) return;
+    const pool = getPool();
+    const resDb = await pool.query(`${ASSIGNMENT_SELECT} WHERE a.case_id = $1 ORDER BY a.assigned_at DESC`, [req.params.id]);
+    res.json({ assignments: resDb.rows.map(mapAssignment) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/* ================================================================== *
+ * MODULES 6 & 8 — CASE CLOSURE + DETAIL / TIMELINE
+ * ================================================================== */
+
+const closureSchema = z.object({
+  closure_type: z.enum(['final_judgment', 'settlement', 'withdrawal', 'transfer_out', 'other']),
+  reason_so: z.string().min(10).max(3000),
+  reason_en: z.string().min(10).max(3000),
+});
+
+/** POST /cases/:id/closure — authorized judicial closure with mandatory reasons. */
+casesRouter.post('/:id/closure', requirePermission('cases:close_judicial'), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    if (!isJudicialOfficerRole(req.user!.role)) {
+      await denyAndAudit(req, res, {
+        action: 'CASE_CLOSE_DENIED',
+        entityType: 'case',
+        entityId: req.params.id,
+        reason: 'Only an authorized judicial officer (Judge / Chief Justice) may close a case.',
+      });
+      return;
+    }
+    const loaded = await loadVisibleCase(req, res, req.params.id);
+    if (!loaded) return;
+    const { row } = loaded;
+    if (['closed', 'archived'].includes(String(row.status))) {
+      res.status(409).json({ error: 'ALREADY_CLOSED', message: 'This case is already closed.' });
+      return;
+    }
+    const parsed = closureSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'VALIDATION_ERROR',
+        message: 'A closure type and bilingual closure reasons (at least 10 characters each) are required.',
+        details: parsed.error.issues,
+      });
+      return;
+    }
+    const pool = getPool();
+    const inserted = await pool.query(
+      `INSERT INTO case_closures (case_id, closure_type, reason_so, reason_en, closed_by_id, is_demo_data)
+       VALUES ($1,$2,$3,$4,$5,TRUE) RETURNING id`,
+      [row.id, parsed.data.closure_type, parsed.data.reason_so.trim(), parsed.data.reason_en.trim(), req.user!.id]
+    );
+    await pool.query(`UPDATE cases SET status = 'closed', updated_at = NOW() WHERE id = $1`, [row.id]);
+    const closureRes = await pool.query(`${CLOSURE_SELECT} WHERE c.id = $1`, [inserted.rows[0].id]);
+    const closure = mapClosure(closureRes.rows[0]);
+    await recordCaseEvent({
+      caseId: String(row.id),
+      eventType: 'closure',
+      actor: actorFrom(req.user!),
+      summarySo: 'Kiiska waa la xidhay (go\'aan garsoor)',
+      summaryEn: 'Case closed by judicial decision',
+      details: { closure_type: closure.closure_type, reason_so: closure.reason_so, reason_en: closure.reason_en },
+    });
+    await recordAuditEvent({
+      actorId: req.user!.id,
+      actorUsername: req.user!.username,
+      actorRole: req.user!.role,
+      action: 'CASE_CLOSED',
+      entityType: 'case',
+      entityId: String(row.id),
+      outcome: 'SUCCESS',
+      details: { caseNumber: row.case_number, closureType: closure.closure_type },
+      req,
+    });
+    const fetched = await pool.query(`${CASE_SELECT} WHERE cs.id = $1`, [row.id]);
+    res.status(201).json({ closure, case: mapCase(fetched.rows[0]) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/** GET /cases/:id/closure — closure history. */
+casesRouter.get('/:id/closure', requirePermission('cases:view'), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const loaded = await loadVisibleCase(req, res, req.params.id);
+    if (!loaded) return;
+    const pool = getPool();
+    const resDb = await pool.query(`${CLOSURE_SELECT} WHERE c.case_id = $1 ORDER BY c.closed_at DESC`, [req.params.id]);
+    const closures = resDb.rows.map(mapClosure);
+    res.json({ closures, closure: closures[0] ?? null });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/** GET /cases/:id/timeline — chronological workflow events. */
+casesRouter.get('/:id/timeline', requirePermission('cases:view'), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const loaded = await loadVisibleCase(req, res, req.params.id);
+    if (!loaded) return;
+    const timeline = await buildCaseTimeline(req.params.id);
+    res.json({ timeline });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/** GET /cases/:id/workspace — complete case bundle for the tabbed case detail view. */
+casesRouter.get('/:id/workspace', requirePermission('cases:view'), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const loaded = await loadVisibleCase(req, res, req.params.id);
+    if (!loaded) return;
+    const { row, grants } = loaded;
+    const pool = getPool();
+    const privileged = isPrivilegedForCase(req.user!, row, grants);
+    const [docs, accessList, reviews, assignments, closures, hearings, judgments, appeals] = await Promise.all([
+      pool.query(
+        `SELECT d.*, u.full_name_en AS uploaded_by_name FROM case_documents d JOIN users u ON u.id = d.uploaded_by_id WHERE d.case_id = $1 ORDER BY d.created_at DESC`,
+        [row.id]
+      ),
+      pool.query(
+        `SELECT a.*, u.full_name_so, u.full_name_en, u.role AS user_role, g.full_name_en AS granted_by_name
+         FROM case_confidential_access a
+         JOIN users u ON u.id = a.user_id JOIN users g ON g.id = a.granted_by_id
+         WHERE a.case_id = $1 ORDER BY a.granted_at DESC`,
+        [row.id]
+      ),
+      pool.query(`${REVIEW_SELECT} WHERE r.case_id = $1 ORDER BY r.decided_at DESC`, [row.id]),
+      pool.query(`${ASSIGNMENT_SELECT} WHERE a.case_id = $1 ORDER BY a.assigned_at DESC`, [row.id]),
+      pool.query(`${CLOSURE_SELECT} WHERE c.case_id = $1 ORDER BY c.closed_at DESC`, [row.id]),
+      pool.query(`${HEARING_SELECT} WHERE h.case_id = $1 ORDER BY h.scheduled_date DESC, h.scheduled_time DESC`, [row.id]),
+      pool.query(`${JUDGMENT_SELECT} WHERE j.case_id = $1 ORDER BY j.created_at DESC`, [row.id]),
+      pool.query(`${APPEAL_SELECT} WHERE a.original_case_id = $1 ORDER BY a.filed_date DESC`, [row.id]),
+    ]);
+    const timeline = await buildCaseTimeline(req.params.id);
+    res.json({
+      case: redactCaseIfNeeded(req.user!, mapCase(row) as unknown as Record<string, unknown>, grants),
+      documents: docs.rows.map((d: Record<string, unknown>) => mapDocument(d)),
+      confidentialAccess: accessList.rows.map((a: Record<string, unknown>) => ({
+        id: String(a.id),
+        case_id: String(a.case_id),
+        user_id: String(a.user_id),
+        user_full_name_so: String(a.full_name_so),
+        user_full_name_en: String(a.full_name_en),
+        user_role: a.user_role,
+        granted_by_id: String(a.granted_by_id),
+        granted_by_name: String(a.granted_by_name),
+        reason: String(a.reason),
+        granted_at: new Date(a.granted_at as string).toISOString(),
+        revoked_at: a.revoked_at ? new Date(a.revoked_at as string).toISOString() : null,
+      })),
+      reviews: reviews.rows.map(mapReview),
+      assignments: assignments.rows.map(mapAssignment),
+      closures: closures.rows.map(mapClosure),
+      closure: closures.rows[0] ? mapClosure(closures.rows[0]) : null,
+      hearings: hearings.rows.map((h: Record<string, unknown>) => mapHearing(h, privileged)),
+      judgments: judgments.rows.map((j: Record<string, unknown>) => mapJudgment(j, privileged)),
+      appeals: appeals.rows.map((a: Record<string, unknown>) => mapAppeal(a, privileged)),
+      timeline,
+    });
   } catch (err) {
     next(err);
   }
@@ -256,6 +818,27 @@ casesRouter.patch('/:id', requirePermission('cases:update'), async (req: Request
     if (!loaded) return;
     const { row } = loaded;
     const body = req.body ?? {};
+
+    // Closed/archived cases are immutable for non-judicial staff. Only holders of the
+    // judicial closure authority (Judge / Chief Justice) may still amend them.
+    if (['closed', 'archived'].includes(String(row.status)) && !hasPermission(req.user!.role, 'cases:close_judicial')) {
+      await recordAuditEvent({
+        actorId: req.user!.id,
+        actorUsername: req.user!.username,
+        actorRole: req.user!.role,
+        action: 'CLOSED_CASE_UPDATE_DENIED',
+        entityType: 'case',
+        entityId: String(row.id),
+        outcome: 'DENIED',
+        details: { caseNumber: row.case_number, caseStatus: row.status },
+        req,
+      }).catch(() => undefined);
+      res.status(409).json({
+        error: 'CASE_CLOSED_LOCKED',
+        message: 'This case is closed. Closed case records may only be amended by an authorized judicial officer.',
+      });
+      return;
+    }
 
     const wantsClose = body.status === 'closed' || body.status === 'archived';
     if (wantsClose && String(row.status) !== body.status && !hasPermission(req.user!.role, 'cases:close_judicial')) {

@@ -1,12 +1,14 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
-import { Globe2, Plus, Scale } from 'lucide-react';
-import type { Appeal, Court, CourtCase, Judgment, SupremeCourtReferral, UserProfile } from '@rcms/shared';
+import { ArrowRightLeft, Globe2, History, Plus, Scale } from 'lucide-react';
+import type { Appeal, AppealTransfer, Court, CourtCase, Judgment, SupremeCourtReferral, UserProfile } from '@rcms/shared';
 import { api } from '../lib/api.js';
 import { useAuth } from '../lib/auth.js';
 import { formatDateOnly, useLang } from '../lib/i18n.js';
 import {
   AlertBox,
   Card,
+  DetailRow,
+  EmptyState,
   Field,
   FormActions,
   GhostButton,
@@ -41,6 +43,11 @@ export default function AppealsPage() {
 
   const [appealOpen, setAppealOpen] = useState(false);
   const [adjudicateTarget, setAdjudicateTarget] = useState<Appeal | null>(null);
+  const [transferTarget, setTransferTarget] = useState<Appeal | null>(null);
+  const [transferForm, setTransferForm] = useState({ to_court_id: '', reason: '' });
+  const [transfers, setTransfers] = useState<AppealTransfer[]>([]);
+  const [transferLoading, setTransferLoading] = useState(false);
+  const [transferError, setTransferError] = useState<string | null>(null);
   const [referralOpen, setReferralOpen] = useState(false);
   const [referralTarget, setReferralTarget] = useState<SupremeCourtReferral | null>(null);
   const [busy, setBusy] = useState(false);
@@ -112,8 +119,71 @@ export default function AppealsPage() {
   const canInitiateReferral = can('appeals:initiate_supreme_referral');
   const canUpdateReferral = can('appeals:update_supreme_referral');
 
+  const courtRank = (level: string) => ({ district_court: 1, regional_court: 2, court_of_appeal: 3, supreme_court_external: 4 }[level] ?? 0);
+  const originCourt = useMemo(
+    () => courts.find((c) => c.id === cases.find((k) => k.id === appealForm.original_case_id)?.court_id) ?? null,
+    [courts, cases, appealForm.original_case_id]
+  );
+  const selectedAppellateCourt = useMemo(
+    () => localCourts.find((c) => c.id === appealForm.appellate_court_id) ?? null,
+    [localCourts, appealForm.appellate_court_id]
+  );
+  const hierarchyValid = Boolean(
+    originCourt && selectedAppellateCourt && courtRank(selectedAppellateCourt.court_level) > courtRank(originCourt.court_level)
+  );
+
+  const openTransfer = async (appeal: Appeal) => {
+    setTransferTarget(appeal);
+    setTransferError(null);
+    setTransferForm({ to_court_id: '', reason: '' });
+    setTransfers([]);
+    setTransferLoading(true);
+    try {
+      const res = await api.appealTransfers(appeal.id);
+      setTransfers(res.transfers);
+    } catch (e) {
+      toast.push('error', e instanceof Error ? e.message : t('errorOccurred'));
+    } finally {
+      setTransferLoading(false);
+    }
+  };
+
+  const submitTransfer = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!transferTarget) return;
+    if (!transferForm.to_court_id) {
+      setTransferError(t('receiveCourtInvalid'));
+      return;
+    }
+    if (transferForm.reason.trim().length < 10) {
+      setTransferError(t('reasonTooShort'));
+      return;
+    }
+    setTransferError(null);
+    setBusy(true);
+    try {
+      await api.transferAppeal(transferTarget.id, {
+        to_court_id: transferForm.to_court_id,
+        reason: transferForm.reason.trim(),
+      });
+      toast.push('success', t('transferSuccess'));
+      const res = await api.appealTransfers(transferTarget.id);
+      setTransfers(res.transfers);
+      setTransferForm({ to_court_id: '', reason: '' });
+      await load();
+    } catch (err) {
+      setTransferError(err instanceof Error ? err.message : t('errorOccurred'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const onCreateAppeal = async (e: FormEvent) => {
     e.preventDefault();
+    if (originCourt && selectedAppellateCourt && !hierarchyValid) {
+      toast.push('error', t('hierarchyInvalidMessage'));
+      return;
+    }
     setBusy(true);
     try {
       const created = await api.createAppeal({
@@ -296,17 +366,24 @@ export default function AppealsPage() {
                       </td>
                       <td className="whitespace-nowrap px-4 py-3 text-xs text-slate-500">{formatDateOnly(a.filed_date)}</td>
                       <td className="px-4 py-3 text-right">
-                        {canAdjudicate && (
-                          <GhostButton
-                            type="button"
-                            onClick={() => {
-                              setAdjudicateTarget(a);
-                              setAdjForm({ status: a.status === 'filed_pending_review' ? 'admitted' : a.status, summary_so: a.appellate_summary_so ?? '', summary_en: a.appellate_summary_en ?? '' });
-                            }}
-                          >
-                            {t('recordAppellateDecision')}
-                          </GhostButton>
-                        )}
+                        <div className="flex flex-wrap justify-end gap-2">
+                          {canAdjudicate && (
+                            <GhostButton
+                              type="button"
+                              onClick={() => {
+                                setAdjudicateTarget(a);
+                                setAdjForm({ status: a.status === 'filed_pending_review' ? 'admitted' : a.status, summary_so: a.appellate_summary_so ?? '', summary_en: a.appellate_summary_en ?? '' });
+                              }}
+                            >
+                              {t('recordAppellateDecision')}
+                            </GhostButton>
+                          )}
+                          {canAdjudicate && !a.status.startsWith('decided_') && a.status !== 'withdrawn' && (
+                            <GhostButton type="button" onClick={() => void openTransfer(a)}>
+                              <ArrowRightLeft className="h-4 w-4" /> {t('transferAppeal')}
+                            </GhostButton>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   ))}
@@ -382,7 +459,10 @@ export default function AppealsPage() {
       {/* Create appeal */}
       <Modal open={appealOpen} onClose={() => setAppealOpen(false)} title={t('registerAppeal')} subtitle={lang === 'so' ? 'Maxkamadda racfaanka waa inay ka sarreysaa tan asaasiga ah (server ayaa hubiya).' : 'The appellate tier must rank above the originating court (server-enforced).'} wide>
         <form onSubmit={onCreateAppeal} className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-          <Field label={t('caseNumber')} required>
+          <div className="sm:col-span-2">
+            <AlertBox kind="warning">{t('supremeCourtRestriction')}</AlertBox>
+          </div>
+          <Field label={t('originalCase')} required>
             <SelectInput value={appealForm.original_case_id} onChange={(e) => setAppealForm({ ...appealForm, original_case_id: e.target.value, appealed_judgment_id: '' })} required>
               <option value="">{lang === 'so' ? '— Dooro kiiska asalka —' : '— Select original case —'}</option>
               {cases.map((c) => (
@@ -402,7 +482,7 @@ export default function AppealsPage() {
               ))}
             </SelectInput>
           </Field>
-          <Field label={t('appellateCourt')} required>
+          <Field label={t('appellateCourt')} required hint={t('hierarchyValidation')}>
             <SelectInput value={appealForm.appellate_court_id} onChange={(e) => setAppealForm({ ...appealForm, appellate_court_id: e.target.value })} required>
               <option value="">{lang === 'so' ? '— Dooro maxkamadda racfaanka —' : '— Select appellate court —'}</option>
               {localCourts.map((c) => (
@@ -438,9 +518,119 @@ export default function AppealsPage() {
             <TextArea value={appealForm.grounds_en} onChange={(e) => setAppealForm({ ...appealForm, grounds_en: e.target.value })} required rows={3} />
           </Field>
           <div className="sm:col-span-2">
-            <FormActions cancelLabel={t('cancel')} submitLabel={t('registerAppeal')} busy={busy} onCancel={() => setAppealOpen(false)} />
+            {originCourt && selectedAppellateCourt ? (
+              hierarchyValid ? (
+                <p className="flex items-center gap-2 text-xs font-semibold text-emerald-700">
+                  <Scale className="h-4 w-4" /> {t('hierarchyValid')}: {enumLabel('courtLevel', originCourt.court_level)} →{' '}
+                  {enumLabel('courtLevel', selectedAppellateCourt.court_level)}
+                </p>
+              ) : (
+                <AlertBox kind="warning">
+                  {t('hierarchyInvalidMessage')} ({enumLabel('courtLevel', originCourt.court_level)} →{' '}
+                  {enumLabel('courtLevel', selectedAppellateCourt.court_level)})
+                </AlertBox>
+              )
+            ) : null}
+          </div>
+          <div className="sm:col-span-2">
+            <FormActions
+              cancelLabel={t('cancel')}
+              submitLabel={t('registerAppeal')}
+              busy={busy}
+              onCancel={() => setAppealOpen(false)}
+            />
+            {originCourt && selectedAppellateCourt && !hierarchyValid && (
+              <p className="mt-2 text-right text-[11px] font-semibold text-red-700">{t('hierarchyInvalidMessage')}</p>
+            )}
           </div>
         </form>
+      </Modal>
+
+      {/* Transfer appeal */}
+      <Modal
+        open={Boolean(transferTarget)}
+        onClose={() => setTransferTarget(null)}
+        title={`${t('transferAppeal')} — ${transferTarget?.appeal_number ?? ''}`}
+        subtitle={t('hierarchyValidation')}
+        wide
+      >
+        {transferTarget && (
+          <div className="space-y-5">
+            <dl className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <DetailRow label={t('originalCase')}>
+                {transferTarget.original_case_number} — {pick(transferTarget.original_case_title_so, transferTarget.original_case_title_en)}
+              </DetailRow>
+              <DetailRow label={t('appellateCourt')}>{pick(transferTarget.appellate_court_name_so, transferTarget.appellate_court_name_en)}</DetailRow>
+              <DetailRow label={t('appealedJudgment')}>{transferTarget.appealed_judgment_number}</DetailRow>
+              <DetailRow label={t('status')}>
+                <StatusBadge value={transferTarget.status} label={enumLabel('appealStatus', transferTarget.status)} />
+              </DetailRow>
+            </dl>
+
+            <AlertBox kind="warning">{t('supremeCourtRestriction')}</AlertBox>
+
+            <form onSubmit={submitTransfer} className="space-y-4">
+              <Field label={t('transferTo')} required>
+                <SelectInput
+                  value={transferForm.to_court_id}
+                  onChange={(e) => setTransferForm({ ...transferForm, to_court_id: e.target.value })}
+                  required
+                >
+                  <option value="">{t('selectPlaceholder')}</option>
+                  {localCourts
+                    .filter((c) => c.id !== transferTarget.appellate_court_id)
+                    .map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {pick(c.name_so, c.name_en)} — {enumLabel('courtLevel', c.court_level)}
+                      </option>
+                    ))}
+                </SelectInput>
+              </Field>
+              <Field label={t('transferReason')} required hint={t('workflowReasonNote')}>
+                <TextArea
+                  value={transferForm.reason}
+                  onChange={(e) => setTransferForm({ ...transferForm, reason: e.target.value })}
+                  rows={3}
+                  required
+                />
+              </Field>
+              {transferError && <AlertBox kind="error">{transferError}</AlertBox>}
+              <div className="flex items-center justify-end gap-2">
+                <GhostButton type="button" onClick={() => setTransferTarget(null)}>
+                  {t('cancel')}
+                </GhostButton>
+                <PrimaryButton type="submit" disabled={busy || transferForm.reason.trim().length < 10}>
+                  <ArrowRightLeft className="h-4 w-4" /> {t('transferAppeal')}
+                </PrimaryButton>
+              </div>
+            </form>
+
+            <section>
+              <h4 className="mb-2 flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-slate-600">
+                <History className="h-4 w-4" /> {t('transferHistory')}
+              </h4>
+              {transferLoading ? (
+                <Spinner />
+              ) : transfers.length === 0 ? (
+                <EmptyState message={t('noTransferHistory')} />
+              ) : (
+                <ul className="space-y-2">
+                  {transfers.map((tr) => (
+                    <li key={tr.id} className="rounded-lg border border-slate-200 px-3 py-2">
+                      <p className="text-sm font-medium text-navy-900">
+                        {pick(tr.from_court_name_so, tr.from_court_name_en)} → {pick(tr.to_court_name_so, tr.to_court_name_en)}
+                      </p>
+                      <p className="text-[11px] text-slate-500">
+                        {t('transferredBy')}: {pick(tr.transferred_by_name_so, tr.transferred_by_name_en)} · {formatDateOnly(tr.transferred_at)}
+                      </p>
+                      <p className="mt-1 text-xs text-slate-700">“{tr.reason}”</p>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+          </div>
+        )}
       </Modal>
 
       {/* Adjudicate */}

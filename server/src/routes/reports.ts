@@ -1,5 +1,5 @@
 import { Router, type Request, type Response, type NextFunction } from 'express';
-import { getEnumLabel, type CourtLevel } from '@rcms/shared';
+import { ROLE_DEFINITIONS, getEnumLabel, type CourtLevel } from '@rcms/shared';
 import { requireAuth, requirePermission } from '../middleware/auth.js';
 import { getPool } from '../db/postgres.js';
 import { recordAuditEvent } from '../security/audit.js';
@@ -18,6 +18,170 @@ async function visibleCaseIds(req: Request): Promise<{ ids: string[]; hiddenCoun
     else ids.push(String(row.id));
   }
   return { ids, hiddenCount, grants };
+}
+
+
+/* ------------------------------------------------------------------ *
+ * MODULE 9 — role-specific dashboard action queues.
+ * Every count is computed against `visibleIds` (confidential cases the
+ * caller may not see are already excluded), so no sealed case is ever
+ * disclosed through task statistics.
+ * ------------------------------------------------------------------ */
+interface TaskDef {
+  key: string;
+  label_so: string;
+  label_en: string;
+  count: number;
+  link: string;
+  severity?: 'normal' | 'attention';
+}
+
+async function buildDashboardTasks(
+  user: NonNullable<Request['user']>,
+  visibleIds: string[]
+): Promise<TaskDef[]> {
+  const pool = getPool();
+  const ids = visibleIds.length ? visibleIds : ['00000000-0000-0000-0000-000000000000'];
+  const count = async (sql: string, params: unknown[]): Promise<number> => {
+    try {
+      const r = await pool.query(sql, params);
+      return Number(r.rows[0]?.c ?? 0);
+    } catch {
+      return 0;
+    }
+  };
+
+  const awaitingReview = () =>
+    count(`SELECT COUNT(*)::int AS c FROM cases WHERE status = 'registered' AND id = ANY($1::uuid[])`, [ids]);
+  const returnedCases = () =>
+    count(
+      `SELECT COUNT(*)::int AS c FROM cases cs WHERE cs.status = 'registered' AND cs.id = ANY($1::uuid[])
+         AND (SELECT r.decision FROM case_reviews r WHERE r.case_id = cs.id ORDER BY r.decided_at DESC LIMIT 1) = 'returned_for_correction'`,
+      [ids]
+    );
+  const awaitingAssignment = () =>
+    count(
+      `SELECT COUNT(*)::int AS c FROM cases WHERE status IN ('active','scheduled','under_judgment')
+         AND assigned_judge_id IS NULL AND id = ANY($1::uuid[])`,
+      [ids]
+    );
+  const upcomingHearings = () =>
+    count(
+      `SELECT COUNT(*)::int AS c FROM hearings h JOIN cases cs ON cs.id = h.case_id
+       WHERE h.status = 'scheduled' AND h.scheduled_date >= CURRENT_DATE AND cs.id = ANY($1::uuid[])`,
+      [ids]
+    );
+  const hearingsNeedingMinutes = () =>
+    count(
+      `SELECT COUNT(*)::int AS c FROM hearings h JOIN cases cs ON cs.id = h.case_id
+       WHERE h.status = 'scheduled' AND h.scheduled_date < CURRENT_DATE
+         AND h.procedural_minutes IS NULL AND cs.id = ANY($1::uuid[])`,
+      [ids]
+    );
+  const myCases = () =>
+    count(
+      `SELECT COUNT(*)::int AS c FROM cases WHERE assigned_judge_id = $2 AND id = ANY($1::uuid[])
+         AND status NOT IN ('closed','archived')`,
+      [ids, user.id]
+    );
+  const myHearings = () =>
+    count(
+      `SELECT COUNT(*)::int AS c FROM hearings h JOIN cases cs ON cs.id = h.case_id
+       WHERE h.presiding_judge_id = $2 AND h.status = 'scheduled' AND h.scheduled_date >= CURRENT_DATE AND cs.id = ANY($1::uuid[])`,
+      [ids, user.id]
+    );
+  const draftsPending = (mineOnly: boolean) =>
+    count(
+      `SELECT COUNT(*)::int AS c FROM judgments j JOIN cases cs ON cs.id = j.case_id
+       WHERE j.status = 'draft_pending_signature' AND cs.id = ANY($1::uuid[])
+       ${mineOnly ? 'AND (j.presiding_judge_id = $2 OR j.recorded_by_id = $2)' : ''}`,
+      mineOnly ? [ids, user.id] : [ids]
+    );
+  const appealsOpen = () =>
+    count(
+      `SELECT COUNT(*)::int AS c FROM appeals a JOIN cases cs ON cs.id = a.original_case_id
+       WHERE a.status IN ('filed_pending_review','admitted','under_deliberation') AND cs.id = ANY($1::uuid[])`,
+      [ids]
+    );
+  const myAppeals = () =>
+    count(
+      `SELECT COUNT(*)::int AS c FROM appeals a JOIN cases cs ON cs.id = a.original_case_id
+       WHERE a.assigned_judge_id = $2 AND a.status IN ('filed_pending_review','admitted','under_deliberation')
+         AND cs.id = ANY($1::uuid[])`,
+      [ids, user.id]
+    );
+  const referralsOpen = () =>
+    count(
+      `SELECT COUNT(*)::int AS c FROM supreme_court_referrals r
+       WHERE r.original_case_id = ANY($1::uuid[]) AND r.external_status IN ('prepared','submitted_external','acknowledged_by_registry')`,
+      [ids]
+    );
+  const closedNotArchived = () =>
+    count(
+      `SELECT COUNT(*)::int AS c FROM cases cs
+       WHERE cs.status = 'closed' AND cs.id = ANY($1::uuid[])
+         AND NOT EXISTS (SELECT 1 FROM digital_archives a WHERE a.original_case_id = cs.id)`,
+      [ids]
+    );
+  const pendingScans = () =>
+    count(`SELECT COUNT(*)::int AS c FROM digital_archives WHERE digitization_status = 'pending_scan'`, []);
+  const suspendedUsers = () => count(`SELECT COUNT(*)::int AS c FROM users WHERE status = 'suspended'`, []);
+
+  const tasks: TaskDef[] = [];
+  switch (user.role) {
+    case 'court_clerk': {
+      tasks.push(
+        { key: 'casesAwaitingReview', label_so: 'Kiisaska sugaya dib-u-eegis', label_en: 'Cases awaiting registrar review', count: await awaitingReview(), link: '/review' },
+        { key: 'returnedCases', label_so: 'Kiisaska la celiyay sixitaan', label_en: 'Cases returned for correction', count: await returnedCases(), link: '/review', severity: 'attention' },
+        { key: 'upcomingHearings', label_so: 'Dhageysiyada soo socda', label_en: 'Upcoming hearings', count: await upcomingHearings(), link: '/hearings' },
+        { key: 'hearingsNeedingMinutes', label_so: 'Dhageysiyo qoraal u baahan', label_en: 'Past hearings needing minutes', count: await hearingsNeedingMinutes(), link: '/hearings', severity: 'attention' }
+      );
+      break;
+    }
+    case 'court_admin': {
+      tasks.push(
+        { key: 'awaitingAssignment', label_so: 'Kiisaska sugaya xilsaaris', label_en: 'Cases awaiting judge assignment', count: await awaitingAssignment(), link: '/assignments' },
+        { key: 'upcomingHearings', label_so: 'Dhageysiyada soo socda', label_en: 'Upcoming hearings', count: await upcomingHearings(), link: '/hearings' },
+        { key: 'hearingsNeedingMinutes', label_so: 'Dhageysiyo qoraal u baahan', label_en: 'Past hearings needing minutes', count: await hearingsNeedingMinutes(), link: '/hearings', severity: 'attention' },
+        { key: 'casesAwaitingReview', label_so: 'Kiisaska sugaya dib-u-eegis', label_en: 'Cases awaiting registrar review', count: await awaitingReview(), link: '/review' }
+      );
+      break;
+    }
+    case 'judge': {
+      tasks.push(
+        { key: 'myAssignedCases', label_so: 'Kiisaska lay xilsaaray', label_en: 'Cases assigned to me', count: await myCases(), link: '/cases' },
+        { key: 'myHearings', label_so: 'Dhageysiyadayda soo socda', label_en: 'My upcoming hearings', count: await myHearings(), link: '/hearings' },
+        { key: 'draftsPendingApproval', label_so: 'Qabyooyin sugaya ansixin', label_en: 'Draft judgments awaiting approval', count: await draftsPending(true), link: '/judgments', severity: 'attention' },
+        { key: 'myAppeals', label_so: 'Racfaanno lay xilsaaray', label_en: 'Appeals assigned to me', count: await myAppeals(), link: '/appeals' }
+      );
+      break;
+    }
+    case 'chief_justice': {
+      tasks.push(
+        { key: 'draftsPendingApproval', label_so: 'Qabyooyin sugaya ansixin', label_en: 'Draft judgments awaiting approval', count: await draftsPending(false), link: '/judgments', severity: 'attention' },
+        { key: 'appealsOpen', label_so: 'Racfaanno la tixgelinayo', label_en: 'Appeals under deliberation', count: await appealsOpen(), link: '/appeals' },
+        { key: 'referralsPrepared', label_so: 'Gudbinno Maxkamadda Sare', label_en: 'Supreme Court referrals open', count: await referralsOpen(), link: '/appeals' },
+        { key: 'casesAwaitingReview', label_so: 'Kiisaska sugaya dib-u-eegis', label_en: 'Cases awaiting registrar review', count: await awaitingReview(), link: '/review' }
+      );
+      break;
+    }
+    case 'records_officer': {
+      tasks.push(
+        { key: 'closedNotArchived', label_so: 'Kiisas xiran oo aan kaydsanayn', label_en: 'Closed cases not yet archived', count: await closedNotArchived(), link: '/archives', severity: 'attention' },
+        { key: 'pendingScans', label_so: 'Kayd u baahan iskaan', label_en: 'Archives pending digitization', count: await pendingScans(), link: '/archives' },
+        { key: 'upcomingHearings', label_so: 'Dhageysiyada soo socda', label_en: 'Upcoming hearings', count: await upcomingHearings(), link: '/hearings' }
+      );
+      break;
+    }
+    default: {
+      tasks.push(
+        { key: 'suspendedUsers', label_so: 'Akoonno la joojiyay', label_en: 'Suspended accounts', count: await suspendedUsers(), link: '/users' },
+        { key: 'awaitingAssignment', label_so: 'Kiisaska sugaya xilsaaris', label_en: 'Cases awaiting judge assignment', count: await awaitingAssignment(), link: '/assignments' },
+        { key: 'auditChain', label_so: 'Hubi silsiladda diiwaanka', label_en: 'Verify the audit chain', count: 1, link: '/audit-logs' }
+      );
+    }
+  }
+  return tasks.filter((task) => task.count > 0);
 }
 
 reportsRouter.get('/dashboard', requireAuth, requirePermission('dashboard:view'), async (req: Request, res: Response, next: NextFunction) => {
@@ -286,6 +450,9 @@ reportsRouter.get('/dashboard', requireAuth, requirePermission('dashboard:view')
       recent_judgments: recentJudgments,
       pending_appeals: pendingAppeals,
       recent_audit: recentAudit,
+      tasks: await buildDashboardTasks(req.user!, ids),
+      role_label_so: ROLE_DEFINITIONS[req.user!.role].label_so,
+      role_label_en: ROLE_DEFINITIONS[req.user!.role].label_en,
     });
   } catch (err) {
     next(err);

@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { ShieldAlert } from 'lucide-react';
-import type { Permission } from '@rcms/shared';
+import type { Permission, UserRole } from '@rcms/shared';
 import { AuthProvider, useAuth } from './lib/auth.js';
 import { LanguageProvider, useLang } from './lib/i18n.js';
 import Layout from './components/Layout.js';
@@ -11,6 +11,9 @@ import DashboardPage from './pages/Dashboard.js';
 import CourtsPage from './pages/Courts.js';
 import UsersPage from './pages/Users.js';
 import CasesPage from './pages/Cases.js';
+import CaseDetailPage from './pages/CaseDetail.js';
+import RegistrarReviewPage from './pages/RegistrarReview.js';
+import JudicialAssignmentPage from './pages/JudicialAssignment.js';
 import HearingsPage from './pages/Hearings.js';
 import JudgmentsPage from './pages/Judgments.js';
 import AppealsPage from './pages/Appeals.js';
@@ -43,7 +46,7 @@ function AccessDenied() {
   );
 }
 
-function ProtectedRoute({ permission, children }: { permission: Permission; children: ReactNode }) {
+function ProtectedRoute({ permission, roles, children }: { permission: Permission; roles?: UserRole[]; children: ReactNode }) {
   const { user, loading, can } = useAuth();
   if (loading) {
     return (
@@ -54,6 +57,7 @@ function ProtectedRoute({ permission, children }: { permission: Permission; chil
   }
   if (!user) return <Navigate to="/login" replace />;
   if (!can(permission)) return <AccessDenied />;
+  if (roles && !roles.includes(user.role)) return <AccessDenied />;
   return <>{children}</>;
 }
 
@@ -115,6 +119,30 @@ export default function App() {
                 element={
                   <ProtectedRoute permission="cases:view">
                     <CasesPage />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/cases/:id"
+                element={
+                  <ProtectedRoute permission="cases:view">
+                    <CaseDetailPage />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/review"
+                element={
+                  <ProtectedRoute permission="cases:update" roles={['court_clerk', 'court_admin', 'chief_justice']}>
+                    <RegistrarReviewPage />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/assignments"
+                element={
+                  <ProtectedRoute permission="cases:update" roles={['court_admin', 'chief_justice']}>
+                    <JudicialAssignmentPage />
                   </ProtectedRoute>
                 }
               />
