@@ -5,9 +5,11 @@ import type { Court } from '@rcms/shared';
 import { api, type ReportData } from '../lib/api.js';
 import { useAuth } from '../lib/auth.js';
 import { useLang } from '../lib/i18n.js';
+import { useDemoMode } from '../lib/useDemoMode.js';
 import { AlertBox, Card, DemoTag, Field, GhostButton, PageHeader, PrimaryButton, SelectInput, Spinner, TextInput, useToasts } from '../components/ui.js';
 
 export default function ReportsPage() {
+  const demoMode = useDemoMode();
   const { t, lang, pick, enumLabel } = useLang();
   const { can } = useAuth();
   const toast = useToasts();
@@ -94,7 +96,7 @@ export default function ReportsPage() {
         }
       />
 
-      <AlertBox kind="warning">{t('demoBannerText')}</AlertBox>
+      {demoMode && <AlertBox kind="warning">{t('demoBannerText')}</AlertBox>}
       {error && (
         <div className="mt-4">
           <AlertBox kind="error">{error}</AlertBox>

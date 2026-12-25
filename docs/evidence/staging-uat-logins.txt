@@ -1,0 +1,68 @@
+RCMS UAT account login/role check (staging-parity instance)
+date_utc: 2026-12-25T16:13:01Z
+target: http://127.0.0.1:3020, NODE_ENV=production, demo mode disabled
+
+{
+  "base": "http://127.0.0.1:3020",
+  "accounts": [
+    {
+      "username": "uat.system.admin",
+      "expected_role": "system_admin",
+      "login_status": 200,
+      "me_role": "system_admin",
+      "court_id": null
+    },
+    {
+      "username": "uat.chief.justice",
+      "expected_role": "chief_justice",
+      "login_status": 200,
+      "me_role": "chief_justice",
+      "court_id": "017ba948-3b1e-44a1-9e31-9fd9d0d7db7f"
+    },
+    {
+      "username": "uat.regional.admin",
+      "expected_role": "court_admin",
+      "login_status": 200,
+      "me_role": "court_admin",
+      "court_id": "7dbc8ecb-423c-4cf4-a4a3-e70855f60e2c"
+    },
+    {
+      "username": "uat.district.clerk",
+      "expected_role": "court_clerk",
+      "login_status": 200,
+      "me_role": "court_clerk",
+      "court_id": "410ba766-156e-44e0-8dd2-d160b7891c7f"
+    },
+    {
+      "username": "uat.district.judge",
+      "expected_role": "judge",
+      "login_status": 200,
+      "me_role": "judge",
+      "court_id": "410ba766-156e-44e0-8dd2-d160b7891c7f"
+    },
+    {
+      "username": "uat.regional.judge",
+      "expected_role": "judge",
+      "login_status": 200,
+      "me_role": "judge",
+      "court_id": "7dbc8ecb-423c-4cf4-a4a3-e70855f60e2c"
+    },
+    {
+      "username": "uat.appeal.judge",
+      "expected_role": "judge",
+      "login_status": 200,
+      "me_role": "judge",
+      "court_id": "017ba948-3b1e-44a1-9e31-9fd9d0d7db7f"
+    },
+    {
+      "username": "uat.records.officer",
+      "expected_role": "records_officer",
+      "login_status": 200,
+      "me_role": "records_officer",
+      "court_id": "7dbc8ecb-423c-4cf4-a4a3-e70855f60e2c"
+    }
+  ],
+  "passed": 8,
+  "total": 8,
+  "failures": []
+}

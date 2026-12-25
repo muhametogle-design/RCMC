@@ -62,7 +62,7 @@ their attempts are denied **and audited**.
 
 ## Verification
 
-`npm test` boots real PostgreSQL + the API and runs **154 checks**, adding the security-audit regressions described in `docs/security-audit.md` (cross-court read/write isolation, least-privilege runtime role, encrypted backup + real restore drill, privilege escalation, audit immutability, numbering/booking races, production env gate, password policy, MFA, rate limiting, idle sessions and antivirus scanning) on top of the 78 workflow checks, including every transition above
+`npm test` boots real PostgreSQL + the API and runs **156 checks**, adding the security-audit regressions described in `docs/security-audit.md` (cross-court read/write isolation, least-privilege runtime role, encrypted backup + real restore drill, privilege escalation, audit immutability, numbering/booking races, production env gate, password policy, MFA, rate limiting, idle sessions and antivirus scanning) on top of the 78 workflow checks, including every transition above
 plus the negative permissions (records officer review queue 403, clerk assignment 403, court admin
 closure 403, non-author judge approval 403, records officer transfer 403, closed-case edit 409).
 

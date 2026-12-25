@@ -11,3 +11,12 @@ client/tsconfig.tsbuildinfo
 # Playwright artifacts
 test-results/
 playwright-report/
+
+# Staging deployment secrets (only the .example templates are committed)
+deploy/staging/.env.staging
+deploy/staging/secrets/*
+!deploy/staging/secrets/.gitkeep
+!deploy/staging/secrets/rclone.conf.example
+
+# Temporary staging restore downloads
+/restore/

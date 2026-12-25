@@ -150,16 +150,24 @@ export function writeEncryptedBackup(plaintext: Buffer, stamp = new Date().toISO
   const filename = `rcms-sool-${stamp}.snapshot.json.enc`;
   const fullPath = path.join(config.storage.backupsDir, filename);
   const encrypted = encryptBackup(plaintext);
-  fs.writeFileSync(fullPath, encrypted, { mode: 0o600 });
+  // Write atomically so a concurrent rclone/backup reader never sees a partial artefact.
+  const tmpPath = `${fullPath}.${process.pid}.tmp`;
+  fs.writeFileSync(tmpPath, encrypted, { mode: 0o600 });
+  fs.renameSync(tmpPath, fullPath);
   const sha256 = sha256Hex(encrypted);
   let offhostPath: string | null = null;
   let offhostVerified = false;
   const offsite = offhostDir();
   if (offsite) {
+    if (path.resolve(offsite) === path.resolve(config.storage.backupsDir)) {
+      throw new Error('RCMS_BACKUP_OFFHOST_DIR must differ from RCMS_BACKUPS_DIR.');
+    }
     fs.mkdirSync(offsite, { recursive: true, mode: 0o700 });
     offhostPath = path.join(offsite, filename);
-    fs.copyFileSync(fullPath, offhostPath);
-    fs.chmodSync(offhostPath, 0o600);
+    const offhostTmp = `${offhostPath}.${process.pid}.tmp`;
+    fs.copyFileSync(fullPath, offhostTmp);
+    fs.chmodSync(offhostTmp, 0o600);
+    fs.renameSync(offhostTmp, offhostPath);
     offhostVerified = sha256Hex(fs.readFileSync(offhostPath)) === sha256;
     if (!offhostVerified) throw new Error('Off-host backup copy failed SHA-256 verification.');
   }
@@ -333,6 +341,9 @@ export async function runRestoreDrill(admin: pg.Pool, backupPath: string): Promi
     database: dbName,
     max: 4,
   });
+  // A terminating backend during the throwaway-DB cleanup can surface on an idle client;
+  // the drill is already complete at that point, so do not crash the process.
+  target.on('error', () => undefined);
   let cleaned = false;
   try {
     const report = await restoreBackupIntoFreshDatabase(backupPath, target, dbName, { documentDir });

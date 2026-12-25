@@ -1,0 +1,261 @@
+
+> rcms-sool@1.0.0 test
+> tsx server/src/tests/integration.test.ts
+
+The files belonging to this database system will be owned by user "user".
+This user must also own the server process.
+
+
+The database cluster will be initialized with this locale configuration:
+  provider:    libc
+  LC_COLLATE:  C.UTF-8
+  LC_CTYPE:    C.UTF-8
+  LC_MESSAGES: C
+  LC_MONETARY: C.UTF-8
+  LC_NUMERIC:  C.UTF-8
+  LC_TIME:     C.UTF-8
+The default text search configuration will be set to "english".
+
+Data page checksums are disabled.
+
+fixing permissions on existing directory /tmp/rcms-pg-staging-final5 ... ok
+creating subdirectories ... ok
+selecting dynamic shared memory implementation ... posix
+selecting default max_connections ... 
+100
+selecting default shared_buffers ... 
+128MB
+selecting default time zone ... 
+Etc/UTC
+creating configuration files ... 
+ok
+running bootstrap script ... 
+ok
+performing post-bootstrap initialization ... 
+ok
+syncing data to disk ... 
+ok
+
+Success. You can now start the database server using:
+
+    '/home/user/RCMC/node_modules/@embedded-postgres/linux-x64/native/bin/pg_ctl' -D /tmp/rcms-pg-staging-final5 -l logfile start
+
+
+2026-12-25 16:16:23.013 UTC [41372] LOG:  starting PostgreSQL 16.16 on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 7.5.0-3ubuntu1~18.04) 7.5.0, 64-bit
+
+2026-12-25 16:16:23.013 UTC [41372] LOG:  listening on IPv6 address "::1", port 55486
+2026-12-25 16:16:23.013 UTC [41372] LOG:  listening on IPv4 address "127.0.0.1", port 55486
+
+2026-12-25 16:16:23.014 UTC [41372] LOG:  listening on Unix socket "/tmp/.s.PGSQL.55486"
+
+2026-12-25 16:16:23.017 UTC [41375] LOG:  database system was shut down at 2026-12-25 16:16:22 UTC
+
+2026-12-25 16:16:23.019 UTC [41372] LOG:  database system is ready to accept connections
+
+[test] PostgreSQL (embedded): PostgreSQL 16.16 on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 7.5.0-3ubuntu1~18.04) 7.5.0, 64-bit
+[RCMS] Security hardening applied: audit_logs is append-only at the database level.
+[RCMS] Runtime least-privilege role active: rcms_app_runtime (superuser=false, ownsTables=false)
+[test] API listening at http://127.0.0.1:42011
+PASS  Health endpoint reports PostgreSQL 16 — PostgreSQL 16.16 on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 7.5.0-3ubuntu1~18.04) 7.5.0, 64-bit
+PASS  Judge login succeeds
+PASS  Session cookie authenticates /auth/me
+PASS  Wrong password is rejected (401)
+PASS  Judge sees assigned confidential case in list — RCMS/RC/2026/0202
+PASS  Dashboard stats are DEMO-labelled with positive totals
+PASS  Dashboard returns required KPI stats + is_demo_data flag — total=9 active=5 closed=3
+PASS  Clerk is DENIED confidential case detail (403) — got 403
+PASS  Confidential case excluded from clerk case list
+PASS  Assigned Judge CAN access confidential case (200)
+PASS  System Administrator cannot record judgments (403) — got 403
+PASS  Judge can record a draft judgment — got 201
+PASS  Clerk cannot approve judgments (403) — got 403
+PASS  Judge can approve & issue judgment — got 200
+PASS  Judge schedules a hearing — got 201 
+PASS  Courtroom double-booking is rejected (409) — got 409
+PASS  Invalid appeal hierarchy rejected or valid hierarchy accepted — got 400 The appellate court tier must rank above the originating court tier (regional_court -> regional_court is not valid).
+PASS  Creating/controlling Supreme Court is DENIED (403) — got 403
+PASS  Chief Justice can log Supreme Court external referral — got 201
+PASS  Clerk cannot initiate Supreme Court referrals (403) — got 403
+PASS  Clerk uploads document to public case — got 201 
+PASS  SHA-256 integrity verification works (judge) — clerk=403 judge=200 valid=true
+PASS  Document download succeeds for authorized user — got 200
+PASS  Clerk DENIED confidential document download (403) — got 403
+PASS  Reports endpoint returns filtered totals — total=9
+PASS  Clerk cannot update system settings (403) — got 403
+PASS  Admin can read system settings
+PASS  Audit SHA-256 hash chain verifies intact — verified=26/26
+PASS  Clerk cannot verify audit chain (403) — got 403
+PASS  Admin creates a PostgreSQL backup with SHA-256 checksum — got 201 type=manual_snapshot file=rcms-sool-2026-12-25T16-16-24-164Z.snapshot.json.enc
+PASS  Clerk cannot create backups (403) — got 403
+PASS  Backup artefact is AES-256-GCM encrypted at rest — file=rcms-sool-2026-12-25T16-16-24-164Z.snapshot.json.enc bytes=462566
+PASS  Tampered backup ciphertext fails authentication (GCM tag)
+PASS  Decrypted backup contains every application table — tables=21
+[RCMS] Security hardening applied: audit_logs is append-only at the database level.
+2026-12-25 16:16:24.684 UTC [41373] LOG:  checkpoint starting: immediate force wait
+
+2026-12-25 16:16:24.729 UTC [41373] LOG:  checkpoint complete: wrote 1120 buffers (6.8%); 1 WAL file(s) added, 0 removed, 0 recycled; write=0.018 s, sync=0.004 s, total=0.045 s; sync files=432, longest=0.001 s, average=0.001 s; distance=10581 kB, estimate=10581 kB; lsn=0/1F45A30, redo lsn=0/1F459F8
+
+PASS  Encrypted backup restores into a fresh database (row counts match) — db=rcms_restore_drill_1798215384349 tables=21 mismatches=0
+PASS  Restore drill targets an isolated throwaway database — db=rcms_restore_drill_1798215384349
+PASS  Restore drill leaves no throwaway database behind — leftover=0
+PASS  Backup retention policy is applied after creation — deleted=0
+PASS  Restored database name matches the source database expectation — rcms_sool
+PASS  Backup payload embeds document bytes with SHA-256 (files, not just metadata) — documents=313 bytes=247946
+PASS  Backup is copied off-host with a matching SHA-256 and the local artefact can be removed — file=rcms-sool-2026-12-25T16-16-24-745Z.snapshot.json.enc offhost=true
+[RCMS] Security hardening applied: audit_logs is append-only at the database level.
+2026-12-25 16:16:25.135 UTC [41390] FATAL:  terminating connection due to administrator command
+
+2026-12-25 16:16:25.137 UTC [41373] LOG:  checkpoint starting: immediate force wait
+
+2026-12-25 16:16:25.141 UTC [41373] LOG:  checkpoint complete: wrote 13 buffers (0.1%); 0 WAL file(s) added, 0 removed, 1 recycled; write=0.001 s, sync=0.001 s, total=0.005 s; sync files=13, longest=0.001 s, average=0.001 s; distance=5294 kB, estimate=10052 kB; lsn=0/2471418, redo lsn=0/24713E0
+
+PASS  Restore from the off-host backup reproduces database rows AND document files — db_mismatches=0 docs=313/313 bytes=247946
+PASS  Court Administrator registers a submitted case awaiting review — got 201 status=registered
+PASS  Registrar review queue lists the submitted case — items=1
+PASS  Records officer is DENIED the registrar review queue (403) — got 403
+PASS  Return-for-correction with a short reason is rejected (400) — got 400
+PASS  Clerk returns the case for correction with a written reason — got 201
+PASS  Clerk accepts the case and it becomes active — got 201 status=active
+PASS  A reviewed case cannot be accepted twice (409) — got 409
+PASS  Review history records both decisions — rows=2
+PASS  Clerk cannot read another court's review history (403) — got 403
+PASS  Assignment queue lists the accepted case awaiting a judge — items=1
+PASS  Assigning a judge from another court is rejected (400) — got 400 JUDGE_COURT_MISMATCH
+PASS  Court Administrator assigns an eligible judge of the same court — got 201 
+PASS  Assigning the same judge twice is rejected (409) — got 409
+PASS  Assignment history is recorded — rows=1
+PASS  Court Administrator cannot close a case (403) — got 403
+PASS  Closure with short bilingual reasons is rejected (400) — got 400
+PASS  Judge closes the case with bilingual reasons — got 201
+PASS  An already closed case cannot be closed again (409) — got 409
+PASS  Closed case is immutable for clerical staff (409) — got 409
+PASS  Closure history returns the judicial closure record — rows=1
+PASS  Case workspace returns tabbed bundles + workflow timeline — timeline=9
+PASS  Clerk cannot open another court's case workspace (403) — got 403
+PASS  Conflict lookup reports courtroom + judge collisions — courtroom=1 judge=1
+PASS  Adjournment without a written reason is rejected (400) — got 400
+PASS  Judge records attendance and outcome minutes — got 200
+PASS  Judge schedules a follow-up hearing — got 201 
+PASS  Next hearing with a courtroom conflict is rejected (409) — got 409 COURTROOM_CONFLICT
+PASS  Adjournment with a reason creates the authorized next hearing — got 200 next=HRG-2026-0048
+PASS  Judge records a draft judgment for revision workflow — got 201
+PASS  Revision with a short note is rejected (400) — got 400
+PASS  Judge records a documented revision — got 200 
+PASS  Revision history is retained with the author — rows=1
+PASS  Court Administrator can never approve a judgment (403) — got 403
+PASS  Court Clerk can never approve a judgment (403) — got 403
+PASS  A judge who is neither author nor presiding cannot approve (403) — got 403
+PASS  Chief Justice approves and issues the revised judgment — got 200
+PASS  Chief Justice files an appeal to a higher regional court — got 201 
+PASS  Appeal transfer history is empty before transfer
+PASS  Transfer to the same court is rejected (400) — got 400
+PASS  Transfer down the hierarchy is rejected (400) — got 400
+PASS  Records officer cannot authorize an appeal transfer (403) — got 403
+PASS  Judge transfers the appeal to the higher court — got 201 
+PASS  Transfer history retains the authorized transfer — rows=1
+PASS  Archive search by case number returns matches — rows=1
+PASS  Archive search filters by year — rows=1
+PASS  Archive search filters by case type — rows=1
+PASS  Archive search is scoped to the caller's court (judge) — rows=0
+PASS  Dashboard returns role-specific task queues with links + bilingual labels — tasks=1 role=Court Clerk / Registrar
+PASS  Dashboard task queues point only at workflow routes the role can open — /hearings
+PASS  Clerk cannot edit a case owned by another court (403) — got 403
+PASS  Clerk cannot read another court's case detail (403) — got 403
+PASS  Clerk case list is limited to own court / assigned / authorized cases — rows=3
+PASS  Chief Justice retains regional read oversight (200) — got 200
+PASS  Regional oversight can read a foreign-court case (200) — got 200
+PASS  Report totals are court-scoped for court staff and regional for oversight — clerk=3 chief=13
+PASS  Dashboard totals are court-scoped for court staff — dashboard=3 report=3
+PASS  System Administrator has region-wide case read access (policy) — got 200
+PASS  Records Officer has region-wide case read access (policy) — got 200
+PASS  Regional read oversight does NOT unlock sealed judicial cases (separation of duties) — admin=403 records=403
+PASS  Records Officer still cannot record judicial decisions (403) — got 403
+PASS  Health reports the restricted runtime role with least privilege — role=rcms_app_runtime lp=true
+PASS  Hearing list cannot be widened beyond the caller's court — rows=0
+PASS  Judge cannot close another court's unassigned case (403) — got 403
+PASS  Clerk registers a case in their own court — got 201 
+PASS  Court administrator cannot review another court's registration (403) — got 403
+PASS  Court administrator cannot assign judges outside their court (403) — got 403
+PASS  Chief Justice retains region-wide review authority — got 201
+PASS  Clerk cannot register a case at another court (403) — got 403
+PASS  Court administrator cannot mint a Chief Justice (403) — got 403
+PASS  Court administrator cannot mint a Judge account (403) — got 403
+PASS  Court administrator cannot create accounts in another court (403) — got 403
+PASS  System Administrator can create a court clerk for the lockout/suspension checks — got 201
+PASS  Newly created account can sign in — got 200
+PASS  Account locks after repeated failed sign-ins (423) — got 423
+PASS  Administrator can suspend an account — got 200
+PASS  Suspension invalidates the existing session (401/403) — got 401
+PASS  Court administrator only enumerates accounts of their own court — scoped=3 all=8
+PASS  Application connects with the restricted runtime role (not owner/superuser) — role=rcms_app_runtime superuser=false ownsTables=false
+PASS  Runtime role has no privilege to modify, truncate or detach audit triggers — update=false delete=false truncate=false trigger=false
+2026-12-25 16:16:26.338 UTC [41393] ERROR:  permission denied for table audit_logs
+2026-12-25 16:16:26.338 UTC [41393] STATEMENT:  UPDATE audit_logs SET outcome = 'DENIED' WHERE id = (SELECT MIN(id) FROM audit_logs)
+
+PASS  Runtime role cannot UPDATE audit_logs (privilege denied)
+2026-12-25 16:16:26.339 UTC [41394] ERROR:  must be owner of table audit_logs
+2026-12-25 16:16:26.339 UTC [41394] STATEMENT:  ALTER TABLE audit_logs DISABLE TRIGGER ALL
+
+PASS  Runtime role cannot disable audit triggers (not owner)
+2026-12-25 16:16:26.341 UTC [41380] ERROR:  audit_logs is append-only: UPDATE is not permitted
+2026-12-25 16:16:26.341 UTC [41380] CONTEXT:  PL/pgSQL function rcms_audit_logs_append_only() line 3 at RAISE
+2026-12-25 16:16:26.341 UTC [41380] STATEMENT:  UPDATE audit_logs SET outcome = 'DENIED' WHERE id = (SELECT MIN(id) FROM audit_logs)
+
+PASS  audit_logs UPDATE is blocked by the database (append-only trigger)
+2026-12-25 16:16:26.351 UTC [41397] ERROR:  audit_logs is append-only: DELETE is not permitted
+2026-12-25 16:16:26.351 UTC [41397] CONTEXT:  PL/pgSQL function rcms_audit_logs_append_only() line 3 at RAISE
+2026-12-25 16:16:26.351 UTC [41397] STATEMENT:  DELETE FROM audit_logs WHERE id = (SELECT MIN(id) FROM audit_logs)
+
+PASS  audit_logs DELETE is blocked by the database (append-only trigger)
+PASS  Audit hash chain still verifies after blocked tampering
+PASS  Audit export carries a valid HMAC signature and complete hash chain — entries=80 errors=
+PASS  Tampering with exported entries or the manifest is detected (payload, chain, signature) — entry_errors=2 manifest_sig=false
+PASS  NDJSON export streams one signed entry per line and is restricted to audit readers — lines=81 count=81 clerk=403
+PASS  Concurrent case registrations all succeed with unique case numbers — statuses=201,201,201,201,201,201 unique=6
+PASS  Concurrent double-booking is rejected (exactly one 201, one 409) — statuses=201,409
+PASS  Malformed JSON body returns 400 (not 500) — got 400
+PASS  Cross-site state-changing request is rejected (403) — got 403
+PASS  CORS does not reflect untrusted origins — acao=null
+PASS  Script content spoofed as PDF is rejected (400) — got 400
+PASS  Migrations are idempotent and can be re-run safely
+PASS  Clerk cannot file documents into another court's case (403) — got 403
+PASS  Judge cannot record a judgment for another court's case (403) — got 403
+PASS  Judge without case authority cannot grant confidential access (403) — got 403
+PASS  Executable uploads are rejected (400) — got 400
+PASS  Court administrator cannot open an archive volume for another court (403) — got 403
+PASS  Court administrator cannot open a confidential archive volume (403) — got 403
+2026-12-25 16:16:26.551 UTC [41398] ERROR:  duplicate key value violates unique constraint "cases_case_number_key"
+2026-12-25 16:16:26.551 UTC [41398] DETAIL:  Key (case_number)=(RCMS/DC-LC/2026/0101) already exists.
+2026-12-25 16:16:26.551 UTC [41398] STATEMENT:  INSERT INTO cases (case_number, title_so, title_en, case_type, court_id, filed_by_id,
+	           plaintiff_or_claimant_demo, defendant_or_respondent_demo, confidentiality_level, status,
+	           filing_date, summary_so, summary_en, is_demo_data)
+	         SELECT case_number, 'Dup (DEMO)', 'Dup (DEMO)', case_type, court_id, filed_by_id,
+	           'Dup', 'Dup', 'public_record', 'registered', CURRENT_DATE, 'Dup', 'Dup', TRUE
+	         FROM cases LIMIT 1
+
+PASS  Database rejects duplicate case numbers (unique constraint)
+PASS  Concurrent reschedules cannot double-book one slot (200 + 409) — statuses=200,409
+PASS  Production env gate rejects demo defaults, owner DB access, wildcard CORS, demo mode and missing AV — fatal=10
+PASS  Shared DEMO credentials are rejected by the password policy before they can be provisioned
+PASS  Production startup refuses DEMO accounts and DEMO quick-login policy — Refusing to start in production with 8 DEMO account(s). Remove the demo seed and provision
+PASS  Password policy blocks short, common and username-derived passwords
+PASS  Global rate limiter allows the budget then returns 429 with Retry-After — status=429 retry=60
+PASS  Idle session expires and is revoked server-side (SESSION_IDLE_EXPIRED) — before=200 after=401 err=SESSION_IDLE_EXPIRED
+PASS  Administrator can create an MFA test account — got 201
+PASS  MFA enrollment + activation works for an authenticated user — enroll=201 activate=200
+PASS  MFA-enabled account cannot sign in without a code and succeeds with a valid TOTP — no_code=401 with_code=200
+PASS  Built-in antivirus check rejects the EICAR test file (400 VIRUS_DETECTED) — got 400 VIRUS_DETECTED
+PASS  External antivirus engine is enforced and fails closed on scanner error — engine_fail=400 engine_clean=201
+PASS  Logout revokes the server session — before=200 after=401
+
+[test] 156/156 checks passed.
+2026-12-25 16:16:27.104 UTC [41372] LOG:  received fast shutdown request
+2026-12-25 16:16:27.105 UTC [41372] LOG:  aborting any active transactions
+2026-12-25 16:16:27.107 UTC [41372] LOG:  background worker "logical replication launcher" (PID 41378) exited with exit code 1
+2026-12-25 16:16:27.107 UTC [41373] LOG:  shutting down
+2026-12-25 16:16:27.107 UTC [41373] LOG:  checkpoint starting: shutdown immediate
+
+2026-12-25 16:16:27.113 UTC [41373] LOG:  checkpoint complete: wrote 90 buffers (0.5%); 0 WAL file(s) added, 0 removed, 0 recycled; write=0.003 s, sync=0.002 s, total=0.006 s; sync files=69, longest=0.001 s, average=0.001 s; distance=163 kB, estimate=9063 kB; lsn=0/249A080, redo lsn=0/249A080
+
+2026-12-25 16:16:27.118 UTC [41372] LOG:  database system is shut down
+

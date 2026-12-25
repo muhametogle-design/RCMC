@@ -48,10 +48,7 @@ export function createApp(): express.Express {
   );
   // Credentialed CORS is same-origin only by default. Additional trusted origins must be
   // explicitly listed in CORS_ALLOWED_ORIGINS (comma-separated) — no origin reflection.
-  const allowedOrigins = (process.env.CORS_ALLOWED_ORIGINS ?? '')
-    .split(',')
-    .map((o) => o.trim())
-    .filter(Boolean);
+  const allowedOrigins = config.corsOrigins;
   app.use(
     cors({
       origin: (origin, callback) => {
@@ -93,7 +90,8 @@ export function createApp(): express.Express {
               owns_tables: runtime.tableOwner,
             }
           : { role: 'initializing', least_privilege: false },
-        demo_data: true,
+        demo_data: config.demoMode,
+        environment: config.env,
         timestamp: new Date().toISOString(),
       });
     } catch (err) {

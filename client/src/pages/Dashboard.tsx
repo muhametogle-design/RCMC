@@ -18,11 +18,13 @@ import type { DashboardSummary } from '@rcms/shared';
 import { api } from '../lib/api.js';
 import { useAuth } from '../lib/auth.js';
 import { formatDateOnly, formatDateTime, useLang } from '../lib/i18n.js';
+import { useDemoMode } from '../lib/useDemoMode.js';
 import { AlertBox, Card, DemoTag, PageHeader, Spinner, StatusBadge } from '../components/ui.js';
 
 const CHART_COLORS = ['#0B1F3A', '#16345e', '#C59B3F', '#2f6f4e', '#7c5cbf', '#9a6a1f', '#33526e'];
 
 export default function DashboardPage() {
+  const demoMode = useDemoMode();
   const { t, lang, pick, enumLabel } = useLang();
   const { user, can } = useAuth();
   const [data, setData] = useState<DashboardSummary | null>(null);
@@ -95,14 +97,16 @@ export default function DashboardPage() {
         title={t('dashboardTitle')}
         subtitle={t('dashboardSubtitle')}
         actions={
-          <span className="inline-flex items-center gap-2 rounded-full border border-gold-500 bg-gold-100 px-3 py-1.5 text-xs font-bold tracking-wide text-gold-600">
-            {t('demoBadge')}
-          </span>
+          demoMode ? (
+            <span className="inline-flex items-center gap-2 rounded-full border border-gold-500 bg-gold-100 px-3 py-1.5 text-xs font-bold tracking-wide text-gold-600">
+              {t('demoBadge')}
+            </span>
+          ) : undefined
         }
       />
 
       <div className="mb-5 space-y-3">
-        <AlertBox kind="warning">{t('demoBannerText')}</AlertBox>
+        {demoMode && <AlertBox kind="warning">{t('demoBannerText')}</AlertBox>}
         {data.confidential_hidden_count > 0 && (
           <AlertBox kind="info">
             <span className="inline-flex items-center gap-2">

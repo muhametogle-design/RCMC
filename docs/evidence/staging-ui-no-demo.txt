@@ -1,0 +1,6 @@
+RCMS production-mode login page check (DEMO credentials and indicators hidden)
+date_utc: 2026-12-25T16:15:56Z
+target: http://127.0.0.1:3020 (NODE_ENV=production, RCMS_ENABLE_DEMO_MODE=false)
+chromium: Chromium 138.0.7204.0
+
+{"url":"http://127.0.0.1:3020/login","hasDemoPassword":false,"hasDemoAccounts":false,"hasDemoBadge":false}

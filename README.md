@@ -16,7 +16,7 @@ Requirements: Node.js 22+, npm. (No system PostgreSQL needed — an embedded Pos
 npm install
 npm run build     # shared → client → server
 npm start         # unified production server on http://0.0.0.0:3000
-npm test          # automated RBAC/security/workflow/audit integration suite (154 checks)
+npm test          # automated RBAC/security/workflow/audit integration suite (156 checks)
 ```
 
 Open the printed URL, sign in with a DEMO account (below). First boot creates the UTF-8 PostgreSQL cluster in `data/pgdata`, applies migrations, and seeds Sool Region DEMO DATA.
@@ -132,7 +132,7 @@ Remaining limitations:
 ```bash
 npm test
 ```
-Boots real PostgreSQL + API and runs 154 checks: health, login/lockout, session revocation, clerk denied sealed case (403 + list exclusion) vs judge access, admin/clerk judgment denial, judge record→revise→approve, courtroom/judge conflict (409) + conflict lookup, appeal hierarchy (400), Supreme Court creation denial (403), chief-only referrals, document upload/SHA-256/download + confidential-download denial, registrar review accept/return (+ mandatory reason, duplicate-accept 409, review history), judicial assignment (court-scope 400, duplicate 409, history), case closure (judicial-only 403, bilingual reason 400, duplicate 409, closed-case immutability 409), case workspace timeline aggregation, hearing attendance/adjournment rules + authorized next hearing, judgment revision history + approval scoping, appeal transfer hierarchy + history, archive search filters + confidential filtering, dashboard task queues, reports, settings/backup authorization, audit-chain verification, logout revocation.
+Boots real PostgreSQL + API and runs 156 checks: health, login/lockout, session revocation, clerk denied sealed case (403 + list exclusion) vs judge access, admin/clerk judgment denial, judge record→revise→approve, courtroom/judge conflict (409) + conflict lookup, appeal hierarchy (400), Supreme Court creation denial (403), chief-only referrals, document upload/SHA-256/download + confidential-download denial, registrar review accept/return (+ mandatory reason, duplicate-accept 409, review history), judicial assignment (court-scope 400, duplicate 409, history), case closure (judicial-only 403, bilingual reason 400, duplicate 409, closed-case immutability 409), case workspace timeline aggregation, hearing attendance/adjournment rules + authorized next hearing, judgment revision history + approval scoping, appeal transfer hierarchy + history, archive search filters + confidential filtering, dashboard task queues, reports, settings/backup authorization, audit-chain verification, logout revocation.
 
 Security-audit regressions (section 18): cross-court mutation **and read** isolation, user-administration
 privilege escalation, database-level audit immutability, least-privilege runtime role, concurrent case
@@ -190,3 +190,32 @@ curl -s -b /tmp/c.txt http://localhost:3000/api/v1/reports/dashboard
 ---
 
 *RCMS Sool Region — built as a production-shaped foundation for a real judicial case-management platform. See `docs/architecture.md` for the full design, threat model and deployment hardening checklist.*
+
+## 7. Staging deployment (prepared, not deployed)
+
+A Docker staging stack is committed for maintainers:
+
+- `Dockerfile` — multi-stage Node 22 image, non-root, health check, bundled ClamAV scanner.
+- `deploy/staging/docker-compose.staging.yml` — PostgreSQL 16, app on the restricted
+  `rcms_app_runtime` role, ClamAV, Caddy automatic HTTPS, 6-hourly encrypted backups and an
+  rclone mirror to S3-compatible storage.
+- `deploy/staging/.env.staging.example` — placeholders only; the filled file is gitignored.
+- `scripts`/CLIs: `cli-provision-uat`, `cli-verify-staging`, `cli-backup`, `cli-restore`.
+
+```bash
+cp deploy/staging/.env.staging.example deploy/staging/.env.staging
+chmod 600 deploy/staging/.env.staging   # fill every REPLACE_* value
+docker compose --env-file deploy/staging/.env.staging \
+  -f deploy/staging/docker-compose.staging.yml up -d --build
+```
+
+Full commands, infrastructure requirements, UAT accounts and the production demo-credential
+gate: [`docs/staging-deployment.md`](docs/staging-deployment.md). Rollback:
+[`docs/staging-rollback.md`](docs/staging-rollback.md). UAT checklist:
+[`docs/uat-checklist.md`](docs/uat-checklist.md). Residual risks:
+[`docs/staging-risks.md`](docs/staging-risks.md). CI workflow installation:
+[`docs/ci/README.md`](docs/ci/README.md).
+
+The staging image/Compose stack was **not executed in the validation sandbox** (no Docker
+daemon). The underlying application behaviour was executed in production mode against
+PostgreSQL 16; see the evidence index in `docs/staging-deployment.md` and `docs/evidence/`.

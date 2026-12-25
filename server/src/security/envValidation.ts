@@ -25,6 +25,9 @@ export function validateEnvironment(env: NodeJS.ProcessEnv = process.env, produc
   const push = (severity: EnvIssue['severity'], key: string, message: string) => issues.push({ severity, key, message });
 
   for (const item of DEV_DEFAULTS) {
+    // The embedded PostgreSQL owner password only applies when the app boots its own cluster.
+    // External deployments authenticate through DATABASE_URL/RCMS_RUNTIME_DATABASE_URL.
+    if (item.envVar === 'PGPASSWORD' && env.DATABASE_URL) continue;
     const value = env[item.envVar] ?? (item.envVar === 'PGPASSWORD' ? env.PGPASSWORD : undefined);
     if (!value || value === item.value) {
       push(production ? 'fatal' : 'warning', item.envVar, `${item.description} still uses the shipped DEMO default — set ${item.envVar} to a strong unique value.`);
@@ -40,6 +43,15 @@ export function validateEnvironment(env: NodeJS.ProcessEnv = process.env, produc
     if (env.RCMS_ENABLE_DEMO_MODE === 'true') push('fatal', 'RCMS_ENABLE_DEMO_MODE', 'DEMO mode (shared demo credentials) must be disabled in production.');
     if (!env.RCMS_TRUST_PROXY) {
       push('fatal', 'RCMS_TRUST_PROXY', 'Set RCMS_TRUST_PROXY to the exact proxy hops/CIDRs so client IPs and rate limits cannot be spoofed.');
+    }
+    if (env.RCMS_TRUST_PROXY === 'false') {
+      push('fatal', 'RCMS_TRUST_PROXY', 'Proxy trust cannot be disabled behind the TLS terminator in production.');
+    }
+    if (env.RCMS_COOKIE_SECURE === 'false') {
+      push('fatal', 'RCMS_COOKIE_SECURE', 'Secure cookies cannot be disabled in production.');
+    }
+    if (env.RCMS_COOKIE_SAMESITE === 'none' && env.RCMS_COOKIE_SECURE !== 'true') {
+      push('fatal', 'RCMS_COOKIE_SAMESITE', 'SameSite=None requires RCMS_COOKIE_SECURE=true.');
     }
     if (!env.RCMS_AV_SCANNER) {
       push('fatal', 'RCMS_AV_SCANNER', 'Production requires an external antivirus engine for uploaded documents (fail-closed scanning).');

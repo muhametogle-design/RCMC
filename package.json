@@ -19,7 +19,11 @@
     "db:restore-drill": "tsx scripts/restore-drill.ts",
     "validate:multi": "node scripts/validation/multi-instance.mjs",
     "validate:migration": "tsx scripts/validation/migration-recovery.mts",
-    "verify:audit-export": "tsx scripts/verify-audit-export.ts"
+    "verify:audit-export": "tsx scripts/verify-audit-export.ts",
+    "db:backup": "node server/dist/cli-backup.js",
+    "db:restore": "node server/dist/cli-restore.js",
+    "staging:provision": "node server/dist/cli-provision-uat.js",
+    "staging:verify": "node server/dist/cli-verify-staging.js"
   },
   "devDependencies": {
     "@playwright/test": "^1.66.1",

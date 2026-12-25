@@ -1,11 +1,20 @@
 /** Real reachability check against the API health endpoint (PostgreSQL-backed). */
-export async function checkDatabaseHealth(): Promise<boolean> {
+export interface RuntimeHealth {
+  online: boolean;
+  demoMode: boolean;
+}
+
+export async function getRuntimeHealth(): Promise<RuntimeHealth> {
   try {
     const res = await fetch('/api/v1/health', { credentials: 'include' });
-    if (!res.ok) return false;
-    const data = (await res.json()) as { status?: string };
-    return data.status === 'ok';
+    if (!res.ok) return { online: false, demoMode: false };
+    const data = (await res.json()) as { status?: string; demo_data?: boolean };
+    return { online: data.status === 'ok', demoMode: data.demo_data === true };
   } catch {
-    return false;
+    return { online: false, demoMode: false };
   }
+}
+
+export async function checkDatabaseHealth(): Promise<boolean> {
+  return (await getRuntimeHealth()).online;
 }

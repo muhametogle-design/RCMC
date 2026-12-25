@@ -1,5 +1,12 @@
 name: Browser E2E (Chromium)
 
+permissions:
+  contents: read
+
+concurrency:
+  group: browser-e2e-${{ github.ref }}
+  cancel-in-progress: true
+
 on:
   workflow_dispatch:
   push:

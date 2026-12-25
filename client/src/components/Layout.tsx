@@ -22,6 +22,7 @@ import {
 import { ROLE_DEFINITIONS, type Permission, type UserRole } from '@rcms/shared';
 import { useAuth } from '../lib/auth.js';
 import { useLang } from '../lib/i18n.js';
+import { useDemoMode } from '../lib/useDemoMode.js';
 
 interface NavItem {
   to: string;
@@ -95,6 +96,7 @@ const SECTIONS: Array<{ titleKey: 'navOverview' | 'navAdministration' | 'navJudi
 ];
 
 export default function Layout() {
+  const demoMode = useDemoMode();
   const { user, logout, can } = useAuth();
   const { lang, setLang, t, pick } = useLang();
   const navigate = useNavigate();
@@ -124,7 +126,7 @@ export default function Layout() {
             </div>
           )}
         </div>
-        {!collapsed && (
+        {!collapsed && demoMode && (
           <div className="mt-4 rounded-lg border border-gold-500/40 bg-white/5 px-3 py-2">
             <p className="text-[10px] font-bold tracking-[0.14em] text-gold-400">{t('demoBadge')}</p>
             <p className="mt-0.5 text-[11px] leading-snug text-navy-100/90">
@@ -232,9 +234,11 @@ export default function Layout() {
                 {t('jurisdiction')} · {lang === 'so' ? 'Waqtiga: EAT (UTC+3)' : 'Timezone: EAT (UTC+3)'}
               </p>
             </div>
-            <span className="hidden items-center rounded-full border border-gold-500 bg-gold-100 px-3 py-1 text-[11px] font-bold tracking-wider text-gold-600 sm:inline-flex">
-              {t('demoBadge')}
-            </span>
+            {demoMode && (
+              <span className="hidden items-center rounded-full border border-gold-500 bg-gold-100 px-3 py-1 text-[11px] font-bold tracking-wider text-gold-600 sm:inline-flex">
+                {t('demoBadge')}
+              </span>
+            )}
             {/* Language switcher — Somali default */}
             <div className="flex overflow-hidden rounded-lg border border-slate-300 text-xs font-bold" role="group" aria-label="Language / Luqadda">
               <button
@@ -271,7 +275,8 @@ export default function Layout() {
           </div>
           <div className="border-t border-amber-200 bg-amber-50 px-4 py-1.5 sm:px-6">
             <p className="text-[11px] font-medium leading-snug text-amber-900">
-              {t('demoBannerText')} <span className="hidden md:inline">· {t('legalSafeguardBanner')}</span>
+              {demoMode ? t('demoBannerText') : t('legalSafeguardBanner')}
+              {demoMode && <span className="hidden md:inline"> · {t('legalSafeguardBanner')}</span>}
             </p>
           </div>
         </header>
@@ -282,7 +287,7 @@ export default function Layout() {
 
         <footer className="border-t border-slate-200 bg-white px-6 py-3">
           <p className="text-center text-[11px] leading-relaxed text-slate-500">
-            {t('judiciaryAdmin')} — {t('demoBadge')} · {t('legalSafeguardBanner')}
+            {t('judiciaryAdmin')} · {t('legalSafeguardBanner')}
           </p>
         </footer>
       </div>

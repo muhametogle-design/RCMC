@@ -137,10 +137,10 @@ authRouter.post('/login', async (req: Request, res: Response, next: NextFunction
 
     res.cookie(config.sessionCookieName, rawToken, {
       httpOnly: true,
-      sameSite: 'lax',
+      sameSite: config.cookieSameSite,
       path: '/',
       maxAge: config.sessionTtlHours * 3600_000,
-      secure: config.env === 'production',
+      secure: config.cookieSecure,
     });
 
     const profile = authFromRow(user);

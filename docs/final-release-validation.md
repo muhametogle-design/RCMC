@@ -1,6 +1,10 @@
 # RCMS — Final Release Validation
 
 Date: 2026-12-25 · Branch: `arena/9601a3ea-rcmc` · Pull request: #2 (open, **not merged**)
+
+> Historical note: this report records the release-validation run at commit `c48895f`
+> (154 checks). Staging preparation later raised the suite to 156 checks; the newer evidence is
+> `docs/evidence/staging-prep-integration-156.txt`. The results below are unchanged.
 Scope: final validation of the production-hardening work that follows the security audit
 (`docs/security-audit.md`). No deployment was performed.
 

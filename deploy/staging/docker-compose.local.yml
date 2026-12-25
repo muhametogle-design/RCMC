@@ -1,0 +1,14 @@
+# Local HTTPS smoke test (self-signed) that mirrors the staging topology.
+#   docker compose --env-file deploy/staging/.env.staging \
+#     -f deploy/staging/docker-compose.staging.yml \
+#     -f deploy/staging/docker-compose.local.yml up -d --build
+# Open https://localhost (accept the local CA warning) and set STAGING_DOMAIN=localhost.
+services:
+  app:
+    environment:
+      CORS_ALLOWED_ORIGINS: https://localhost
+  caddy:
+    environment:
+      STAGING_DOMAIN: localhost
+    volumes:
+      - ./Caddyfile.local:/etc/caddy/Caddyfile:ro

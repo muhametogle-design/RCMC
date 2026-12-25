@@ -1,0 +1,60 @@
+RCMS UAT provisioning (staging mode)
+date_utc: 2026-12-25T16:08:01Z
+
+{
+  "ok": true,
+  "deployment": "staging",
+  "courts": [
+    "DC-LC",
+    "DC-TL",
+    "DC-XD",
+    "DC-CY",
+    "RC-SOOL",
+    "CA-SOOL",
+    "SC-NAT-EXT"
+  ],
+  "accounts": [
+    {
+      "username": "uat.system.admin",
+      "role": "system_admin",
+      "court": null
+    },
+    {
+      "username": "uat.chief.justice",
+      "role": "chief_justice",
+      "court": "CA-SOOL"
+    },
+    {
+      "username": "uat.regional.admin",
+      "role": "court_admin",
+      "court": "RC-SOOL"
+    },
+    {
+      "username": "uat.district.clerk",
+      "role": "court_clerk",
+      "court": "DC-LC"
+    },
+    {
+      "username": "uat.district.judge",
+      "role": "judge",
+      "court": "DC-LC"
+    },
+    {
+      "username": "uat.regional.judge",
+      "role": "judge",
+      "court": "RC-SOOL"
+    },
+    {
+      "username": "uat.appeal.judge",
+      "role": "judge",
+      "court": "CA-SOOL"
+    },
+    {
+      "username": "uat.records.officer",
+      "role": "records_officer",
+      "court": "RC-SOOL"
+    }
+  ],
+  "demo_accounts": 0,
+  "note": "Passwords were read from environment variables and are not printed. Rotate after the UAT cycle."
+}

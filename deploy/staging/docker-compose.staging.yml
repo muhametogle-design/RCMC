@@ -1,0 +1,174 @@
+# RCMS staging stack: PostgreSQL 16, app (runtime role), ClamAV, Caddy HTTPS, backups.
+# Usage:
+#   docker compose --env-file deploy/staging/.env.staging \
+#     -f deploy/staging/docker-compose.staging.yml up -d --build
+# The app is never published directly; all traffic goes through Caddy.
+
+name: rcms-staging
+
+x-db-env: &db-env
+  NODE_ENV: production
+  RCMS_DEPLOYMENT_ENV: staging
+  DATABASE_URL: postgres://${POSTGRES_OWNER_USER}:${POSTGRES_OWNER_PASSWORD}@postgres:5432/${RCMS_ACTIVE_DB:-rcms_sool}
+  RCMS_RUNTIME_DATABASE_URL: postgres://rcms_app_runtime:${RCMS_APP_DB_PASSWORD}@postgres:5432/${RCMS_ACTIVE_DB:-rcms_sool}
+  RCMS_STORAGE_DIR: /var/lib/rcms/storage
+  RCMS_DOCUMENTS_DIR: ${RCMS_ACTIVE_DOCUMENTS_DIR:-/var/lib/rcms/storage/documents}
+  RCMS_BACKUPS_DIR: /var/lib/rcms/storage/backups
+  RCMS_BACKUP_OFFHOST_DIR: /var/lib/rcms/offhost
+  RCMS_AV_SCANNER: node /app/deploy/staging/bin/clamd-scan.mjs
+  CLAMD_HOST: clamav
+  CLAMD_PORT: "3310"
+  STAGING_DOMAIN: ${STAGING_DOMAIN}
+
+services:
+  postgres:
+    image: postgres:16.4-bookworm
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_OWNER_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_OWNER_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+      RCMS_APP_DB_PASSWORD: ${RCMS_APP_DB_PASSWORD}
+    volumes:
+      - rcms-pgdata:/var/lib/postgresql/data
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    networks:
+      - internal
+
+  clamav:
+    image: clamav/clamav:stable
+    restart: unless-stopped
+    volumes:
+      - rcms-clamav-db:/var/lib/clamav
+    healthcheck:
+      test: ["CMD-SHELL", "clamdcheck.sh"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 180s
+    networks:
+      - internal
+      - edge
+
+  app:
+    image: ${RCMS_IMAGE:-rcms-staging:local}
+    build:
+      context: ../../..
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file:
+      - .env.staging
+    environment:
+      <<: *db-env
+      PORT: "3000"
+      CORS_ALLOWED_ORIGINS: https://${STAGING_DOMAIN}
+      RCMS_TRUST_PROXY: "1"
+      RCMS_COOKIE_SECURE: "true"
+      RCMS_ENABLE_DEMO_MODE: "false"
+    volumes:
+      - rcms-storage:/var/lib/rcms/storage
+      - rcms-offhost:/var/lib/rcms/offhost
+    depends_on:
+      postgres:
+        condition: service_healthy
+      clamav:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/v1/health').then(r=>r.json()).then(j=>process.exit(j.status==='ok'?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 90s
+    networks:
+      - internal
+      - edge
+
+  caddy:
+    image: caddy:2.8-alpine
+    restart: unless-stopped
+    environment:
+      STAGING_DOMAIN: ${STAGING_DOMAIN}
+      ACME_EMAIL: ${ACME_EMAIL}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - rcms-caddy-data:/data
+      - rcms-caddy-config:/config
+    depends_on:
+      app:
+        condition: service_healthy
+    networks:
+      - edge
+
+  # Encrypted snapshots (database + documents + audit) every RCMS_BACKUP_INTERVAL_SECONDS.
+  # Start with: docker compose ... --profile backup up -d backup backup-remote
+  backup:
+    profiles: ["backup"]
+    image: ${RCMS_IMAGE:-rcms-staging:local}
+    restart: unless-stopped
+    env_file:
+      - .env.staging
+    environment:
+      <<: *db-env
+      RCMS_BACKUP_INTERVAL_SECONDS: ${RCMS_BACKUP_INTERVAL_SECONDS:-21600}
+    command: ["/bin/sh", "/app/deploy/staging/backup/backup-loop.sh"]
+    volumes:
+      - rcms-storage:/var/lib/rcms/storage
+      - rcms-offhost:/var/lib/rcms/offhost
+    depends_on:
+      postgres:
+        condition: service_healthy
+      app:
+        condition: service_healthy
+    networks:
+      - internal
+
+  # Mirrors the encrypted backup volume to S3-compatible storage using rclone.
+  # Requires deploy/staging/secrets/rclone.conf (chmod 600, never committed).
+  backup-remote:
+    profiles: ["backup"]
+    image: rclone/rclone:1.68.1
+    restart: unless-stopped
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >
+        while true; do
+          if rclone copy /storage/backups "$${RCMS_BACKUP_REMOTE}" --checksum --exclude "*.tmp" --log-level INFO; then
+            rclone check /storage/backups "$${RCMS_BACKUP_REMOTE}" --checksum --one-way --log-level INFO || echo "[backup-remote] verification failed" >&2;
+          else
+            echo "[backup-remote] copy failed" >&2;
+          fi;
+          sleep "$${RCMS_BACKUP_SYNC_SECONDS:-3600}";
+        done
+    environment:
+      RCLONE_CONFIG: /config/rclone/rclone.conf
+      RCMS_BACKUP_REMOTE: ${RCMS_BACKUP_REMOTE}
+      RCMS_BACKUP_SYNC_SECONDS: "3600"
+    volumes:
+      - rcms-storage:/storage:ro
+      - ./secrets/rclone.conf:/config/rclone/rclone.conf:ro
+      - ./backup:/scripts:ro
+    networks:
+      - internal
+      - edge
+
+volumes:
+  rcms-pgdata:
+  rcms-storage:
+  rcms-offhost:
+  rcms-clamav-db:
+  rcms-caddy-data:
+  rcms-caddy-config:
+
+networks:
+  internal:
+    internal: true
+  edge:

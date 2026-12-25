@@ -7,7 +7,7 @@
 import { initDatabase, closeDatabase, activateRuntimeRole, getOwnerPool, isRuntimeRoleActive } from '../db/postgres.js';
 import { inspectRuntimeRole } from '../db/runtimeRole.js';
 import { runMigrations } from '../db/migrate.js';
-import { seedDemoDataIfEmpty, DEMO_PASSWORD } from '../db/seed.js';
+import { seedDemoDataIfEmpty, assertNoDemoDataInProduction, DEMO_PASSWORD } from '../db/seed.js';
 import { createApp } from '../app.js';
 import { getPool, getDatabaseName } from '../db/postgres.js';
 import fs from 'node:fs';
@@ -1297,8 +1297,25 @@ async function main() {
     check(
       'Production env gate rejects demo defaults, owner DB access, wildcard CORS, demo mode and missing AV',
       ['RCMS_SESSION_SECRET', 'RCMS_AUDIT_SECRET', 'RCMS_BACKUP_ENCRYPTION_KEY', 'DATABASE_URL', 'RCMS_RUNTIME_DATABASE_URL', 'CORS_ALLOWED_ORIGINS', 'RCMS_AV_SCANNER'].every((k) => fatalKeys.includes(k)) &&
-        validateEnvironment({ NODE_ENV: 'production', RCMS_ENABLE_DEMO_MODE: 'true' } as NodeJS.ProcessEnv, true).some((i) => i.key === 'RCMS_ENABLE_DEMO_MODE' && i.severity === 'fatal'),
+        validateEnvironment({ NODE_ENV: 'production', RCMS_ENABLE_DEMO_MODE: 'true' } as NodeJS.ProcessEnv, true).some((i) => i.key === 'RCMS_ENABLE_DEMO_MODE' && i.severity === 'fatal') &&
+        validateEnvironment({ NODE_ENV: 'production', RCMS_COOKIE_SECURE: 'false', RCMS_TRUST_PROXY: 'false' } as NodeJS.ProcessEnv, true).some((i) => i.key === 'RCMS_COOKIE_SECURE' && i.severity === 'fatal') &&
+        validateEnvironment({ NODE_ENV: 'production', RCMS_COOKIE_SECURE: 'false', RCMS_TRUST_PROXY: 'false' } as NodeJS.ProcessEnv, true).some((i) => i.key === 'RCMS_TRUST_PROXY' && i.severity === 'fatal'),
       `fatal=${fatalKeys.length}`
+    );
+    check(
+      'Shared DEMO credentials are rejected by the password policy before they can be provisioned',
+      !validatePasswordStrength(DEMO_PASSWORD).valid
+    );
+    let demoGuardError = '';
+    try {
+      await assertNoDemoDataInProduction(true);
+    } catch (err) {
+      demoGuardError = (err as Error).message;
+    }
+    check(
+      'Production startup refuses DEMO accounts and DEMO quick-login policy',
+      demoGuardError.includes('DEMO account') || demoGuardError.includes('allow_demo_quick_login'),
+      demoGuardError.slice(0, 90)
     );
     check(
       'Password policy blocks short, common and username-derived passwords',

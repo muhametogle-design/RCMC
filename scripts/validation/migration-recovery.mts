@@ -55,6 +55,7 @@ async function freshCopy(): Promise<pg.Pool> {
     database: dbName,
     max: 4,
   });
+  pool.on('error', () => undefined);
   await runMigrations(pool);
   const report = await restoreBackupIntoFreshDatabase(backupFile, pool, dbName, { documentDir: docsDir });
   if (report.mismatches.length || report.documents.mismatches.length) {

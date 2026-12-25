@@ -4,11 +4,13 @@ import { ALL_ROLES, ROLE_DEFINITIONS, type BackupRecord, type Permission, type S
 import { api, type StorageMetrics } from '../lib/api.js';
 import { useAuth } from '../lib/auth.js';
 import { formatDateTime, useLang } from '../lib/i18n.js';
+import { useDemoMode } from '../lib/useDemoMode.js';
 import { AlertBox, BadgeCheckRow, Card, Field, FormActions, PageHeader, PrimaryButton, Spinner, StatusBadge, TextInput, useToasts } from '../components/ui.js';
 
 type Tab = 'general' | 'security' | 'backup' | 'account';
 
 export default function SettingsPage() {
+  const demoMode = useDemoMode();
   const { t, lang, setLang, pick, enumLabel } = useLang();
   const { user, can, refresh } = useAuth();
   const toast = useToasts();
@@ -227,7 +229,7 @@ export default function SettingsPage() {
                 <h2 className="font-display text-lg font-bold text-navy-900">{lang === 'so' ? 'Ogeysiisyada Sharciga' : 'Legal Notices'}</h2>
                 <div className="mt-2 h-0.5 w-12 bg-gold-500" />
                 <div className="mt-4 space-y-3">
-                  <AlertBox kind="warning">{t('demoBannerText')}</AlertBox>
+                  {demoMode && <AlertBox kind="warning">{t('demoBannerText')}</AlertBox>}
                   <AlertBox kind="info">{t('legalSafeguardBanner')}</AlertBox>
                   <AlertBox kind="info">{t('supremeCourtNotice')}</AlertBox>
                 </div>

@@ -31,7 +31,11 @@ async function main(): Promise<void> {
   const app = createApp();
   const server = app.listen(config.port, config.host, () => {
     console.log(`[RCMS] Regional Court Management System listening on http://${config.host}:${config.port} (env: ${config.env})`);
-    console.log('[RCMS] DEMO DATA mode — all seeded records are fictitious demonstration data.');
+    if (config.demoMode) {
+      console.log('[RCMS] DEMO DATA mode — all seeded records are fictitious demonstration data.');
+    } else {
+      console.log('[RCMS] DEMO DATA disabled — only provisioned staging/production records are served.');
+    }
     const av = antivirusStatus();
     console.log(`[RCMS] Antivirus: ${av.note}`);
   });

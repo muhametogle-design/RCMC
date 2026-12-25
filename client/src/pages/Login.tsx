@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { checkDatabaseHealth } from '../lib/dbStatus.js';
+import { getRuntimeHealth } from '../lib/dbStatus.js';
 import { KeyRound, Loader2, Scale, ShieldCheck, User } from 'lucide-react';
 import { ALL_ROLES, ROLE_DEFINITIONS } from '@rcms/shared';
 import { useAuth } from '../lib/auth.js';
@@ -27,10 +27,13 @@ export default function LoginPage() {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [dbOnline, setDbOnline] = useState(false);
+  const [demoMode, setDemoMode] = useState(false);
   useEffect(() => {
     let cancelled = false;
-    void checkDatabaseHealth().then((ok) => {
-      if (!cancelled) setDbOnline(ok);
+    void getRuntimeHealth().then((health) => {
+      if (cancelled) return;
+      setDbOnline(health.online);
+      setDemoMode(health.demoMode);
     });
     return () => {
       cancelled = true;
@@ -116,8 +119,12 @@ export default function LoginPage() {
 
           <div className="relative px-10 pb-10 xl:px-14">
             <div className="rounded-xl border border-gold-500/40 bg-white/5 px-4 py-3">
-              <p className="text-[11px] font-bold tracking-[0.14em] text-gold-400">{t('demoBadge')}</p>
-              <p className="mt-1 text-[13px] leading-relaxed text-navy-100">{t('demoBannerText')}</p>
+              {demoMode && (
+                <>
+                  <p className="text-[11px] font-bold tracking-[0.14em] text-gold-400">{t('demoBadge')}</p>
+                  <p className="mt-1 text-[13px] leading-relaxed text-navy-100">{t('demoBannerText')}</p>
+                </>
+              )}
               <p className="mt-1 text-[13px] leading-relaxed text-navy-100/80">{t('supremeCourtNotice')}</p>
             </div>
             <div className="mt-4 flex items-center gap-2 text-xs text-navy-100/70">
@@ -140,9 +147,11 @@ export default function LoginPage() {
                   <p className="text-[11px] text-slate-500">{t('jurisdiction')}</p>
                 </div>
               </div>
-              <span className="rounded-full border border-gold-500 bg-gold-100 px-2.5 py-1 text-[10px] font-bold tracking-wider text-gold-600">
-                {t('demoBadge')}
-              </span>
+              {demoMode && (
+                <span className="rounded-full border border-gold-500 bg-gold-100 px-2.5 py-1 text-[10px] font-bold tracking-wider text-gold-600">
+                  {t('demoBadge')}
+                </span>
+              )}
             </div>
 
             <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-xl sm:p-8">
@@ -206,8 +215,9 @@ export default function LoginPage() {
               </p>
             </div>
 
-            {/* DEMO accounts */}
-            <div className="mt-5 rounded-2xl border border-gold-500/50 bg-white p-5 shadow-sm sm:p-6">
+            {/* DEMO accounts — only rendered when the server reports DEMO mode enabled. */}
+            {demoMode && (
+              <div className="mt-5 rounded-2xl border border-gold-500/50 bg-white p-5 shadow-sm sm:p-6">
               <div className="flex items-center justify-between gap-2">
                 <h2 className="font-display text-[15px] font-bold text-navy-900">{t('demoAccountsTitle')}</h2>
                 <span className="rounded bg-gold-100 px-2 py-0.5 text-[10px] font-bold tracking-wider text-gold-600">
@@ -243,7 +253,8 @@ export default function LoginPage() {
                   ? 'Tusaalo: isku day clerk.demo si aad u aragto xannibaadda kiisaska qarsoon, ka dib judge.demo si aad u aragto gelitaanka la idmay.'
                   : 'Try clerk.demo to see confidential-case blocking, then judge.demo to see authorized access. Admins cannot approve judgments.'}
               </p>
-            </div>
+              </div>
+            )}
           </div>
         </section>
       </div>

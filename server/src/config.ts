@@ -8,8 +8,18 @@ const __dirname = path.dirname(__filename);
 // Resolve repository root regardless of whether running from src/ or dist/
 export const REPO_ROOT = path.resolve(__dirname, '../..');
 
+const env = process.env.NODE_ENV || 'development';
+
+/** Comma-separated allowlist; never a wildcard. Same-origin (no Origin header) is always allowed. */
+function parseOrigins(raw: string | undefined): string[] {
+  return (raw ?? '')
+    .split(',')
+    .map((origin) => origin.trim())
+    .filter(Boolean);
+}
+
 export const config = {
-  env: process.env.NODE_ENV || 'development',
+  env,
   port: Number(process.env.PORT || 3000),
   trustProxy: (() => {
     const raw = process.env.RCMS_TRUST_PROXY;
@@ -42,6 +52,11 @@ export const config = {
     maxFiles: Number(process.env.RCMS_BACKUP_MAX_FILES || 30),
     offhostDir: process.env.RCMS_BACKUP_OFFHOST_DIR || '',
   },
+  // Staging and production must run with NODE_ENV=production. Secure cookies can be forced on
+  // independently for HTTPS terminations that do not set NODE_ENV.
+  cookieSecure: process.env.RCMS_COOKIE_SECURE ? process.env.RCMS_COOKIE_SECURE === 'true' : env === 'production',
+  cookieSameSite: (process.env.RCMS_COOKIE_SAMESITE as 'lax' | 'strict' | 'none' | undefined) || 'lax',
+  corsOrigins: parseOrigins(process.env.CORS_ALLOWED_ORIGINS),
   sessionCookieName: 'rcms_session',
   sessionTtlHours: Number(process.env.SESSION_TTL_HOURS || 8),
   sessionIdleMinutes: Number(process.env.SESSION_IDLE_MINUTES || 30),

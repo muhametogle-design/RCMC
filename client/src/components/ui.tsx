@@ -1,6 +1,7 @@
 import { useEffect, type ReactNode } from 'react';
 import { AlertTriangle, CheckCircle2, Info, Loader2, Lock, X } from 'lucide-react';
 import { useLang } from '../lib/i18n.js';
+import { useDemoMode } from '../lib/useDemoMode.js';
 import type { Language } from '@rcms/shared';
 
 /* ---------- Toast ---------- */
@@ -131,6 +132,8 @@ export function StatusBadge({ value, label }: { value: string; label?: string })
 }
 
 export function DemoTag({ lang }: { lang: Language }) {
+  const demoMode = useDemoMode();
+  if (!demoMode) return null;
   return (
     <span className="inline-flex items-center rounded border border-gold-500 bg-gold-100 px-1.5 py-0.5 text-[10px] font-bold tracking-wider text-gold-600">
       {lang === 'so' ? 'TUSAALE' : 'DEMO'}

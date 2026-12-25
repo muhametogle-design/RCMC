@@ -1158,17 +1158,40 @@ export async function seedDemoDataIfEmpty(): Promise<{ seeded: boolean; reason: 
 }
 
 /**
- * Production guard: refuse to run with seeded DEMO accounts / shared demo credentials.
- * Operators migrating an existing demo database must delete or re-provision those accounts
- * before switching NODE_ENV to production (see docs/security-audit.md §6).
+ * Hard gate for production/staging-parity deployments.
+ *
+ * Refuses to start when the database still contains DEMO accounts (flagged or with the
+ * `*.demo` username convention), when the DEMO quick-login policy is enabled, or when the
+ * shared DEMO password is still accepted by the password policy. Exporting the production
+ * switch allows the integration suite to prove the gate without booting a second server.
  */
-export async function assertNoDemoDataInProduction(): Promise<void> {
-  if (config.env !== 'production') return;
-  const pool = getOwnerPool();
-  const demo = await pool.query(`SELECT COUNT(*)::int AS c FROM users WHERE is_demo_data = TRUE OR username LIKE '%.demo'`);
+export async function assertNoDemoDataInProduction(
+  production = config.env === 'production',
+  pool: ReturnType<typeof getOwnerPool> = getOwnerPool()
+): Promise<void> {
+  if (!production) return;
+
+  // Defence in depth: the shared DEMO password must never satisfy the password policy.
+  const demoPasswordAllowed = (await import('../security/crypto.js')).validatePasswordStrength(DEMO_PASSWORD).valid;
+  if (demoPasswordAllowed) {
+    throw new Error('Refusing to start in production: the shared DEMO password passes the password policy.');
+  }
+
+  const demo = await pool.query(
+    `SELECT COUNT(*)::int AS c FROM users WHERE is_demo_data = TRUE OR username LIKE '%.demo'`
+  );
   if (Number(demo.rows[0]?.c ?? 0) > 0) {
     throw new Error(
       `Refusing to start in production with ${demo.rows[0].c} DEMO account(s). Remove the demo seed and provision real accounts with unique credentials.`
+    );
+  }
+
+  const policy = await pool.query(
+    `SELECT value_json->>'allow_demo_quick_login' AS allow FROM system_settings WHERE key = 'security.policy'`
+  );
+  if (policy.rows[0]?.allow === 'true') {
+    throw new Error(
+      'Refusing to start in production: security.policy allow_demo_quick_login is enabled. Disable DEMO quick login before deployment.'
     );
   }
 }

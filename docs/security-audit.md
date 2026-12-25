@@ -4,7 +4,7 @@ Date: 2026-12-25 · Scope: whole repository. First pass at `5300b71`; production
 completed on `arena/9601a3ea-rcmc` on top of `4d2b384` (PR #2, unmerged).
 Method: full source review of auth/RBAC, routes, guards, migrations, storage, audit and client routing;
 automated black-box + database-level tests against a real PostgreSQL 16.16 instance (`npm test`,
-now **154 checks**), plus real Chromium 138 Playwright execution, two-instance concurrency and
+now **156 checks**), plus real Chromium 138 Playwright execution, two-instance concurrency and
 migration-recovery drills. Final evidence: `docs/final-release-validation.md` and `docs/evidence/`.
 
 Everything listed under "fixed" has a regression test in `server/src/tests/integration.test.ts`
@@ -119,7 +119,7 @@ concurrent reschedules at the same slot and require exactly one success + one 40
 
 ## 5. Production-readiness follow-up — item-by-item evidence
 
-Everything below is implemented on branch `arena/9601a3ea-rcmc` and covered by the 154-check suite
+Everything below is implemented on branch `arena/9601a3ea-rcmc` and covered by the 156-check suite
 unless the row explicitly says otherwise.
 
 | # | Requirement | Status | Implementation | Evidence / regression test | Residual limitation |
@@ -171,7 +171,7 @@ unless the row explicitly says otherwise.
 
 ```bash
 npm run build -w shared
-PGDATA_DIR=/tmp/rcms-pg-release EMBEDDED_PG_PORT=55480 npm test   # 154/154 checks
+PGDATA_DIR=/tmp/rcms-pg-release EMBEDDED_PG_PORT=55480 npm test   # 156/156 checks
 npx tsc -p server/tsconfig.json --noEmit
 npx tsc -p client/tsconfig.json --noEmit
 npx tsc -p e2e/tsconfig.json --noEmit
@@ -181,7 +181,7 @@ npm run build
 ```
 
 **Verdict:** the ten requested production-readiness items are implemented and evidenced, including
-154/154 integration checks, 8/8 Chromium E2E tests, a two-instance concurrency/shutdown drill,
+156/156 integration checks, 8/8 Chromium E2E tests, a two-instance concurrency/shutdown drill,
 off-host encrypted backup + restore with document bytes, and a migration-recovery drill against a
 restored production-like copy. Remaining limitations are operational (GitHub-hosted CI, true
 off-site replication, WORM/SIEM sink, shared rate-limit store, MFA programme completion). This
