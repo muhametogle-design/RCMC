@@ -1,0 +1,8 @@
+node_modules/
+dist/
+data/
+.pgdata/
+storage/
+*.log
+.env
+.DS_Store

@@ -1,0 +1,45 @@
+import { config } from './config.js';
+import { initDatabase, closeDatabase } from './db/postgres.js';
+import { runMigrations } from './db/migrate.js';
+import { seedDemoDataIfEmpty } from './db/seed.js';
+import { createApp } from './app.js';
+import { verifyAuditChain } from './security/audit.js';
+
+async function main(): Promise<void> {
+  const dbInfo = await initDatabase();
+  console.log(`[RCMS] PostgreSQL connected (${dbInfo.mode}): ${dbInfo.version}`);
+
+  await runMigrations();
+  console.log('[RCMS] Database migrations applied.');
+
+  const seed = await seedDemoDataIfEmpty();
+  console.log(`[RCMS] Demo seed: ${seed.seeded ? 'seeded' : 'already present'} — ${seed.reason}`);
+
+  const chain = await verifyAuditChain().catch(() => null);
+  if (chain) {
+    console.log(`[RCMS] Audit hash chain: ${chain.valid ? 'VALID' : 'BROKEN'} (${chain.verifiedEntries}/${chain.totalEntries} entries)`);
+  }
+
+  const app = createApp();
+  const server = app.listen(config.port, config.host, () => {
+    console.log(`[RCMS] Regional Court Management System listening on http://${config.host}:${config.port} (env: ${config.env})`);
+    console.log('[RCMS] DEMO DATA mode — all seeded records are fictitious demonstration data.');
+  });
+
+  const shutdown = async (signal: string) => {
+    console.log(`[RCMS] Received ${signal}, shutting down...`);
+    server.close(async () => {
+      await closeDatabase();
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(1), 10_000).unref();
+  };
+  process.on('SIGTERM', () => void shutdown('SIGTERM'));
+  process.on('SIGINT', () => void shutdown('SIGINT'));
+}
+
+main().catch(async (err) => {
+  console.error('[RCMS] Fatal startup error:', err);
+  await closeDatabase().catch(() => undefined);
+  process.exit(1);
+});

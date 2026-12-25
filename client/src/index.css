@@ -1,0 +1,56 @@
+@import "tailwindcss";
+
+@theme {
+  --color-navy-950: #060f1f;
+  --color-navy-900: #0b1f3a;
+  --color-navy-800: #10294b;
+  --color-navy-700: #16345e;
+  --color-navy-600: #1e4479;
+  --color-navy-100: #dbe4f0;
+  --color-navy-50: #eef2f8;
+  --color-gold-600: #a87f2d;
+  --color-gold-500: #c59b3f;
+  --color-gold-400: #d4af63;
+  --color-gold-100: #f3e9d2;
+  --color-ivory: #f4f6f9;
+  --font-display: Georgia, "Times New Roman", Times, serif;
+  --font-sans: "Segoe UI", system-ui, -apple-system, Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+
+html {
+  font-family: var(--font-sans);
+}
+
+body {
+  background-color: var(--color-ivory);
+  color: #0f172a;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Slim elegant scrollbars for sidebar / tables */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #b9c4d4 transparent;
+}
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+*::-webkit-scrollbar-thumb {
+  background: #b9c4d4;
+  border-radius: 9999px;
+}
+
+input, select, textarea {
+  outline: none;
+}
+input:focus, select:focus, textarea:focus {
+  border-color: var(--color-gold-500) !important;
+  box-shadow: 0 0 0 3px rgba(197, 155, 63, 0.18);
+}
+
+@media print {
+  aside, header {
+    display: none !important;
+  }
+}
